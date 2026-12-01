@@ -17,6 +17,7 @@
 #include <compat/msvc.h>  /* snprintf shim for MSVC < 2015 (buildbot msvc05/10) */
 #include "dsp.h"
 #include "dsp_acc40.h"
+#include "risc_div.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -305,6 +306,128 @@ uint8_t dsp_branch_condition_table[32 * 8];
 static uint16_t mirror_table[65536];
 static uint8_t dsp_ram_8[0x2000];
 
+/* Late write-back of an external load (issue #811) -- the DSP side of
+ * gpu_ldx_slot in src/tom/gpu.c, which carries the full rationale.
+ * JTRM Rev 8 p.136, TOM/JERRY bug 13 "Scoreboard failure on successive
+ * writes" ("This bug applies to both Tom & Jerry"): after
+ * `load (r3),r2 / moveq 3,r2` the load data is written into r2 AFTER the
+ * moveq.  Xenowings' DSP joypad reader does `load (r0=JOYSTICK),r1 /
+ * moveq #0,r1`; letting the moveq win threw away the joypad row that
+ * was just read.  The DSP's local bus holds F1A000-F1A1FF (control
+ * registers), F1B000-F1CFFF (RAM) and F1D000-F1DFFF (wave table ROM) --
+ * JTRM p.98; the whole F1A000-F1DFFF span is treated as local here, so
+ * the unlisted F1A200-F1AFFF gap never arms the fix-up.  Everything else
+ * goes through the external gateway (JTRM p.36-37, "Memory Interface",
+ * shared with the DSP per p.97), the joystick included: a JOY1 read
+ * enables the external joystick input buffers (p.95). */
+static uint32_t *dsp_ldx_slot = NULL;
+/* Diagnostics (test ABI): late write-backs applied since DSPReset.
+ * Monotonic, not serialized. */
+uint64_t dsp_load_wb_fixups = 0;
+
+static void DSPLoadNoteExternal(uint32_t addr)
+{
+	addr &= 0xFFFFFF;
+	if (addr < 0xF1A000 || addr > 0xF1DFFF)
+		dsp_ldx_slot = &dsp_reg[dsp_opcode_second_parameter];
+}
+
+/* Called right after an external load executed (dsp_ldx_slot set).
+ * Returns the load's register slot if the next instruction (at dsp_pc)
+ * writes that register without reading it and is not a load/store, else
+ * NULL.  Pure field-2 writers (same opcode numbers as the GPU): resmac
+ * 19, move 34, moveq 35, movefa 37, movei 38, move pc 51, mtoi 55,
+ * normi 56; move/mtoi/normi also read field 1.  Only peeks DSP local
+ * RAM, so the fetch has no bus side effects. */
+static uint32_t *DSPLoadOverwritePeek(uint32_t *val, uint32_t *pc)
+{
+	uint32_t off, n, p1, p2;
+	uint16_t op;
+
+	if (dsp_pc < DSP_WORK_RAM_BASE || dsp_pc >= DSP_WORK_RAM_BASE + 0x2000 - 1)
+		return NULL;
+	off = dsp_pc - DSP_WORK_RAM_BASE;
+	op  = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
+	n   = op >> 10;
+	p1  = (op >> 5) & 0x1F;
+	p2  = op & 0x1F;
+	if (n != 19 && n != 34 && n != 35 && n != 37 && n != 38
+	      && n != 51 && n != 55 && n != 56)
+		return NULL;
+	if ((n == 34 || n == 55 || n == 56) && p1 == p2)
+		return NULL;
+	if (&dsp_reg[p2] != dsp_ldx_slot)
+		return NULL;
+	*val = *dsp_ldx_slot;
+	*pc  = dsp_pc;
+	return dsp_ldx_slot;
+}
+
+/* Indexed store of a divide's result (issues #811, #895).  JTRM Rev 8
+ * p.134, TOM/JERRY bug 2 "Scoreboard Failure on Indexed Addressing Mode
+ * Stores" ("applies to both Tom & Jerry"): the data of store
+ * instructions 49, 50, 60 and 61 is not scoreboarded, so when it is the
+ * result of a divide still in flight the store writes the register's OLD
+ * contents; the address registers stay fully protected.
+ *
+ * Which registers ARE protected comes from the netlists (jag_sim
+ * netlists/jerry, identical to tom/; docs/jtrm-errata.md bug 2):
+ *   - on the store's first tick the destination port carries the
+ *     implicit base r14/r15 (DSP_EXEC.NET Impdai/Danwsel1/Dstanwi) and
+ *     the source port the raw field-1 bits (Srcanwi := JOIN (srcopin,
+ *     srctopi)); SBOARD.NET:127-130 compares both against pending
+ *     writes, with the source compare enabled by `srcrrd + precomp`, so
+ *     for the immediate forms 49/50 the 5-bit OFFSET is compared as if
+ *     it named a register;
+ *   - a match against the divide target holds the store until the
+ *     quotient is written back (SBOARD.NET:380-384 Divdwait);
+ *   - the data register is read one tick later on the compdld wait
+ *     state (EXECON.NET:173-189), which no scoreboard term checks.
+ * So the store sees the old value unless its base register, or its
+ * field 1 -- index register or immediate offset -- names the divide's
+ * destination.  Xenowings relies on both outcomes: the joypad reader's
+ * `div r9,r8 / store r8,(r14+1)` stores the joypad bits (field 1 = 1),
+ * its sound-effect setup's `div r12,r7 / store r7,(r14+7)` stores the
+ * quotient (field 1 = 7 = r7: interlocked).
+ * Modeled for the instruction immediately after the divide only (the
+ * documented pattern; an intervening instruction may be the manual's
+ * dependent "protection instruction", which this does not decode).
+ * Diagnostics (test ABI): stale-data stores applied since DSPReset.
+ * Monotonic, not serialized. */
+uint64_t dsp_div_store_fixups = 0;
+
+/* Called right after a divide executed, dsp_pc at the next instruction.
+ * Returns the divide's destination slot if that instruction is an
+ * indexed store whose data register is that slot and which the
+ * scoreboard does not hold up (base register and field 1 both differ
+ * from it -- see above), else NULL.  Only peeks DSP local RAM. */
+static uint32_t *DSPDivStorePeek(uint32_t *divDst, uint32_t *pc)
+{
+	uint32_t off, n, p1, p2;
+	uint16_t op;
+
+	if (dsp_pc < DSP_WORK_RAM_BASE || dsp_pc >= DSP_WORK_RAM_BASE + 0x2000 - 1)
+		return NULL;
+	off = dsp_pc - DSP_WORK_RAM_BASE;
+	op  = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
+	n   = op >> 10;
+	p1  = (op >> 5) & 0x1F;
+	p2  = op & 0x1F;
+	if (n != 49 && n != 50 && n != 60 && n != 61)
+		return NULL;
+	if (&dsp_reg[p2] != divDst)
+		return NULL;
+	/* Base register is the divide target, or field 1 (index register
+	 * or raw immediate offset, compared as a register number) is: the
+	 * store waits for the quotient and stores it. */
+	if (((n == 49 || n == 60) && p2 == 14)
+	      || ((n == 50 || n == 61) && p2 == 15)
+	      || p1 == p2)
+		return NULL;
+	*pc = dsp_pc;
+	return divDst;
+}
+
 static uint32_t dspgo_poll_count;
 
 #define BRANCH_CONDITION(x)		dsp_branch_condition_table[(x) + ((jaguar_flags & 7) << 5)]
@@ -322,12 +445,426 @@ uint32_t dsp_exec_opcode_count = 0;
 /* Instruction slots a DSP-issued D_FLAGS store waits out before it
  * retires: the slot holding the store itself, plus the one instruction
  * already past Read Operands behind it in the pipeline.  While the delay
- * is outstanding a cleared IMASK cannot yet let an interrupt in, and a
- * `jump` still reads its target register from dspPreStoreBank.  See the
- * D_FLAGS case in DSPWriteLong for the hardware citation. */
+ * is outstanding a cleared IMASK cannot yet let an interrupt in, and the
+ * register-bank switch the store selects has not happened yet: dsp_reg /
+ * dsp_alternate_reg still point at the bank that was live when the store
+ * issued, so EVERY register operand of the instruction behind it -- source
+ * and destination alike -- uses the pre-store bank.  The switch is
+ * committed (DSPUpdateRegisterBanks) when the delay reaches zero, at the
+ * redirect of a taken jump/jr, or by an interrupt.  See the D_FLAGS case in
+ * DSPWriteLong for the hardware citation (issues #853, d220aa2). */
 #define DSP_FLAGS_RETIRE_DELAY 2
 static uint32_t dspFlagsRetireDelay = 0;
-static uint32_t * dspPreStoreBank = NULL;
+
+/* ------------------------------------------------------------------ *
+ * DSP pipeline / external-gateway timing model (issue #313 remainder,
+ * timing-campaign S1; core option virtualjaguar_gpu_pipeline_timing,
+ * default off -- the one option now covers both RISC cores).
+ *
+ * The DSP "is a variant of the GPU within Tom" with the same
+ * pipe-lining (JTRM v8 p.97: "Pipe-Lining -- Refer to the 'Pipe-Lining'
+ * section on the GPU description").  The netlists agree at the gate
+ * level: jag_sim netlists/jerry/SBOARD.NET and EXECON.NET are
+ * byte-identical to netlists/tom/SBOARD.NET and EXECON.NET, the local
+ * memory arbitration in jerry/DSP_MEM.NET matches tom/GPU_MEM.NET, and
+ * jerry/DSP_GATE.NET is the GPU gateway state machine minus the
+ * 64-bit/phrase path.  So the scoreboard, write-back and gateway rules
+ * of the GPU model in src/tom/gpu.c -- pinned against the netlists
+ * (docs/gpu-timing-spec.md R2/R3/R5/R9/R15/R16) and by Verilator on the
+ * GPU island (§14: write-back port conflict, L = 7 + D) -- carry over
+ * by netlist identity.  The model below is that code with three DSP
+ * differences, each cited where it is applied:
+ *
+ *   - local space is $F18000-$F1FFFF (DSP_MEM.NET), so GPU RAM is an
+ *     external transaction for the DSP;
+ *   - external memory sits behind JERRY's 16-bit interface (JTRM v8
+ *     p.97), so a long transfer is two word cycles (JMEM.NET), priced
+ *     by bus_arbiter_dsp_access();
+ *   - indexed-store DATA is not score-boarded (TOM/JERRY bug 2, JTRM v8
+ *     p.134; already modeled for its data effect by
+ *     dsp_div_store_fixups), so it never waits on a pending result --
+ *     but field 1 of every indexed op is (SBOARD.NET:130, see
+ *     dsp_div_store_fixups): an index register, or for 43/44/49/50 the
+ *     immediate offset compared as a register number.
+ *
+ * Constants: everything in CORE time is netlist-identical to the GPU
+ * and inherits its pins.  INFERRED (not simulated -- no JERRY Verilator
+ * rig exists): the JERRY<->TOM bus handshake is taken to cost what the
+ * GPU's idle-bus grant costs (DSP_PIPE_GRANT_CLKS), and the split
+ * transfer's pause state one clock (bus_arbiter.c).
+ *
+ * With the model on, every opcode's base cost is 1 tick (R1) instead of
+ * the legacy dsp_opcode_cycles[] table, whose 2/3/9/4-cycle entries for
+ * loads, indexed loads, DIV and MMULT are the hand-tuned stand-ins for
+ * exactly what R5/R6/R9/R15 now model -- keeping both would double-
+ * count.  MMULT (R17, per-element cost unpinned) is charged 1, the same
+ * as the GPU model.  The table still drives the default path, which is
+ * byte-identical with the option off.
+ *
+ * Cycle domains follow the bus_arbiter.h contract, as in gpu.c:
+ * dsp_bus_stall is WALL time (gateway waits, pending external loads,
+ * DRAM/ROM/I/O access) and is rescaled under risc_clock_scale;
+ * dsp_pipe_core_stall is CORE time and is deducted unscaled.
+ *
+ * All model state is transient (bounded by one external transfer plus
+ * one divide): never serialized, zeroed on DSPReset, interrupt dispatch
+ * (bank switch) and option toggle -- the GPU model's convention. */
+#define DSP_PIPE_GRANT_CLKS   2u   /* GPU idle-bus grant (ARB.NET); INFERRED for JERRY */
+#define DSP_PIPE_EXT_ISSUE    2u   /* gateway issue phase (DSP_GATE.NET == GATEWAY.NET) */
+#define DSP_PIPE_EXT_RETURN   3u   /* load data return + scoreboard write */
+#define DSP_PIPE_LOCAL_LOAD   3u   /* local-RAM load latency (SBOARD.NET) */
+#define DSP_PIPE_LOCAL_REPEAT 2u   /* local load engine: one op per 2 ticks */
+#define DSP_PIPE_DIV_TICKS    16u  /* 32-bit quotient at 2 bits/tick (DIVIDE.NET) */
+#define DSP_PIPE_LOCAL_LO     0xF18000u
+#define DSP_PIPE_LOCAL_HI     0xF1FFFFu
+
+/* Per-instruction stall accumulators (see the domain note above).
+ * dsp_bus_stall also carries the dram_timing self-cost with the model
+ * off; it is only ever nonzero when one of the two options is on. */
+static uint32_t dsp_bus_stall;
+static uint32_t dsp_pipe_core_stall;
+/* Sub-cycle remainder of the wall->scaled conversion of dsp_bus_stall
+ * (sysclk-hundredths, modulo 100); always 0 at stock scale.  Not
+ * serialized -- same precedent as gpu_stall_scale_accum. */
+static uint32_t dsp_stall_scale_accum;
+
+static uint64_t dsp_pipe_clock;        /* cycles executed since reset */
+static uint64_t dsp_ext_done[2];       /* split-transaction load/store slots */
+static uint64_t dsp_gate_issue_free;   /* gateway issue-phase serialization */
+static uint64_t dsp_local_busy_until;  /* local load engine */
+static uint64_t dsp_reg_ready[32];     /* pending load/div result per reg */
+static uint8_t  dsp_reg_ready_ext[32]; /* nonzero = that wait is wall time */
+static uint8_t  dsp_pipe_prev_dest = 0xFF; /* prev instr's ALU dest, 0xFF none */
+static uint8_t  dsp_pipe_prev_flags = 0;   /* prev instr set the flags */
+
+/* Diagnostics (test ABI): stall cycles charged and external transfers
+ * issued by the model.  Monotonic since DSPReset (NOT cleared by
+ * DSPPipeTimingReset, which also runs on every interrupt), not
+ * serialized -- same convention as gpu_pipe_stall_total. */
+uint64_t dsp_pipe_stall_total = 0;
+
+/* Stall breakdown by cause (test ABI) -- mirrors the GPU side
+ * (gpu_pipe_stall_*).  Monotonic since the last DSPReset.
+ *   score = pending load/div result (scoreboard)
+ *   raw   = ALU result-use interlock (R2)
+ *   port  = write-back port conflict (R4)
+ *   flags = flags interlock (R3)
+ *   extra = fixed issue extras (MOVEI +2 R16, indexed load +2 R6,
+ *           indexed store +1 R7) -- structural, not a hazard
+ *   issue = instructions issued, ticks = ticks consumed */
+uint64_t dsp_pipe_stall_score = 0;
+uint64_t dsp_pipe_stall_raw   = 0;
+uint64_t dsp_pipe_stall_port  = 0;
+uint64_t dsp_pipe_stall_flags = 0;
+uint64_t dsp_pipe_stall_extra = 0;
+/* The same breakdown per opcode (test ABI), so a schedule author can
+ * see WHICH instruction paid the stall -- mirrors gpu_pipe_*_by_op. */
+uint64_t dsp_pipe_raw_by_op[64];
+uint64_t dsp_pipe_score_by_op[64];
+uint64_t dsp_pipe_issue_total = 0;
+uint64_t dsp_pipe_ticks_total = 0;
+uint64_t dsp_pipe_ext_total   = 0;
+
+/* Operand classification per DSP opcode.  Bit 0: field 1 names a
+ * register this op reads.  Bit 1: field 2 names a register this op
+ * reads.  Bit 2: this op writes the field-2 register.  Bit 3: the
+ * field-2 read is NOT score-boarded (indexed-store data, TOM/JERRY bug
+ * 2) -- it still occupies a register-file read port for the write-back
+ * rule.  Bit 4: field 1 is an immediate offset that the score-board
+ * nevertheless compares as a register number (43/44/49/50:
+ * Srca_reg_ena := OR2 (srcrrd, precomp), SBOARD.NET:130) -- it waits on
+ * that register like a read but takes no read port.  Same encoding as
+ * gpu_pipe_flags[] (which has no bit 3/4 terms); the DSP-only opcodes
+ * (32 subqmod, 33 sat16s, 42 sat32s, 48 mirror, 62 illegal, 63 addqmod)
+ * differ from the GPU map.  moveta/movefa's alternate-bank operand and
+ * the implicit R14/R15 base of the indexed forms are not tracked, as on
+ * the GPU. */
+static const uint8_t dsp_pipe_flags[64] = {
+   7, 7, 6, 6, 7, 7, 6, 6,     /* add addc addq addqt sub subc subq subqt */
+   6, 7, 7, 7, 6, 2, 6, 6,     /* neg and or xor not btst bset bclr */
+   7, 7, 3, 4, 3, 7, 6, 7,     /* mult imult imultn resmac imacn div abs sh */
+   6, 6, 7, 6, 7, 6, 3, 2,     /* shlq shrq sha sharq ror rorq cmp cmpq */
+   6, 6, 5, 4, 1, 4, 4, 5,     /* subqmod sat16s move moveq moveta movefa movei loadb */
+   5, 5, 6, 20, 20, 3, 3, 3,   /* loadw load sat32s load_r14_ix load_r15_ix storeb storew store */
+   6, 26, 26, 4, 1, 0, 6, 5,   /* mirror store_r14_ix store_r15_ix move_pc jump jr mmult mtoi */
+   5, 0, 5, 5, 11, 11, 0, 6    /* normi nop load_r14_ri load_r15_ri store_r14_ri store_r15_ri illegal addqmod */
+};
+
+/* Flag-setting opcodes: the GPU table for the shared opcodes, plus the
+ * DSP-only ones that set Z/N(/C) in this core (subqmod, sat16s,
+ * sat32s, mirror, addqmod). */
+static const uint8_t dsp_pipe_sets_flags[64] = {
+   1,1,1,0,1,1,1,0, 1,1,1,1,1,1,1,1,       /* add..bclr (addqt/subqt no) */
+   1,1,0,0,0,1,1,1, 1,1,1,1,1,1,1,1,       /* mult..cmpq (imultn/imacn/resmac no) */
+   1,1,0,0,0,0,0,0, 0,0,1,0,0,0,0,0,       /* subqmod,sat16s; sat32s; moves/loads no */
+   1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,1        /* mirror; addqmod */
+};
+
+void DSPPipeTimingReset(void)
+{
+	unsigned i;
+	dsp_pipe_clock       = 0;
+	dsp_bus_stall        = 0;
+	dsp_pipe_core_stall  = 0;
+	dsp_ext_done[0]      = 0;
+	dsp_ext_done[1]      = 0;
+	dsp_gate_issue_free  = 0;
+	dsp_local_busy_until = 0;
+	dsp_pipe_prev_dest   = 0xFF;
+	dsp_pipe_prev_flags  = 0;
+	for (i = 0; i < 32; i++)
+	{
+		dsp_reg_ready[i]     = 0;
+		dsp_reg_ready_ext[i] = 0;
+	}
+}
+
+void DSPClockScaleReset(void)
+{
+	dsp_stall_scale_accum = 0;
+}
+
+/* Score-board check before dispatch -- GPUPipeCheckUse() with the
+ * bug-2 exemption.  The charge is the MAX of the overlapping wait
+ * sources (pending load/div result R5/R9/R15, one-deep ALU result-use
+ * interlock R2, write-back port conflict §14, flags interlock R3);
+ * fixed issue extras (MOVEI +2 R16, indexed load +2 R6, indexed store
+ * +1 R7) are added on top. */
+static void DSPPipeCheckUse(uint32_t index)
+{
+	uint8_t f = dsp_pipe_flags[index];
+	uint64_t ready = dsp_pipe_clock;
+	uint32_t wait, extra;
+	int wait_is_ext = 0;
+	/* Which interlock fired, for the per-cause stall counters. */
+	int stall_kind = 0;   /* 0 none, 1 scoreboard, 2 RAW, 3 port, 4 flags */
+	int sb2 = (f & 2) && !(f & 8);     /* field-2 read is score-boarded */
+	int sb1 = (f & 1) || (f & 16);     /* field 1 is score-board compared */
+
+	if (sb1)
+	{
+		uint64_t r = dsp_reg_ready[dsp_opcode_first_parameter];
+		if (r > ready)
+		{
+			ready = r;
+			wait_is_ext = dsp_reg_ready_ext[dsp_opcode_first_parameter];
+		}
+	}
+	if (sb2)
+	{
+		uint64_t r = dsp_reg_ready[dsp_opcode_second_parameter];
+		if (r > ready)
+		{
+			ready = r;
+			wait_is_ext = dsp_reg_ready_ext[dsp_opcode_second_parameter];
+		}
+	}
+	wait = (uint32_t)(ready - dsp_pipe_clock);
+	if (wait)
+		stall_kind = 1;                   /* scoreboard: pending result */
+	if (wait < 1 && dsp_pipe_prev_dest != 0xFF)
+	{
+		if ((sb1 && dsp_opcode_first_parameter == dsp_pipe_prev_dest)
+		 || (sb2 && dsp_opcode_second_parameter == dsp_pipe_prev_dest))
+		{
+			wait = 1;                       /* ALU RAW interlock (R2) */
+			stall_kind = 2;
+		}
+		else if ((f & 1) && (f & 2)
+		      && !((f & 8) && dsp_opcode_second_parameter == dsp_pipe_prev_dest))
+		{
+			/* Write-back port conflict (JTRM v8 p.35 "Register
+			 * Write-Back"; Verilator §14): two register reads, neither
+			 * the pending write-back target.  An unscoreboarded read of
+			 * the target still conceals the write-back -- the port rule
+			 * is about addresses, not the scoreboard. */
+			wait = 1;                      /* write-back port conflict */
+			stall_kind = 3;
+		}
+	}
+	if (wait < 1 && dsp_pipe_prev_flags)
+	{
+		/* addc(1)/subc(5) always read carry; jump(52)/jr(53) read the
+		 * flags only for a real condition (cc field != 0). */
+		if (index == 1 || index == 5
+		   || ((index == 52 || index == 53) && dsp_opcode_second_parameter != 0))
+		{
+			wait = 1;                       /* flags interlock (R3) */
+			stall_kind = 4;
+		}
+	}
+	extra = 0;
+	if (index == 38)                          extra = 2;  /* movei: 3 ticks */
+	else if (index == 43 || index == 44
+	      || index == 58 || index == 59)      extra = 2;  /* indexed load */
+	else if (index == 49 || index == 50
+	      || index == 60 || index == 61)      extra = 1;  /* indexed store */
+	if (wait)
+	{
+		if (wait_is_ext)
+			dsp_bus_stall += wait;
+		else
+			dsp_pipe_core_stall += wait;
+		dsp_pipe_stall_total += wait;
+		switch (stall_kind)
+		{
+			case 1: dsp_pipe_stall_score += wait;
+			        if (index < 64) dsp_pipe_score_by_op[index] += wait;
+			        break;
+			case 2: dsp_pipe_stall_raw   += wait;
+			        if (index < 64) dsp_pipe_raw_by_op[index] += wait;
+			        break;
+			case 3: dsp_pipe_stall_port  += wait; break;
+			case 4: dsp_pipe_stall_flags += wait; break;
+			default: break;
+		}
+	}
+	if (extra)
+	{
+		dsp_pipe_core_stall += extra;
+		dsp_pipe_stall_total += extra;
+		dsp_pipe_stall_extra += extra;
+	}
+}
+
+/* A load/store opcode touched `addr` -- GPUPipeMemAccess() with the
+ * DSP's local decode and JERRY's 16-bit external interface.  Local
+ * space never uses the gateway (3-tick non-blocking load, engine takes
+ * one op per 2 ticks); anything else is a split-transaction external
+ * transfer with two pending slots, a store first drains pending loads,
+ * the issue phase serializes back-to-back memops, and only USE of the
+ * result (or slot exhaustion) blocks. */
+static void DSPPipeMemAccess(uint32_t addr, int isLoad, int isLong)
+{
+	uint64_t t, t0, done;
+	uint32_t cost;
+	int slot;
+
+	addr &= 0xFFFFFF;
+	t0 = dsp_pipe_clock + dsp_bus_stall + dsp_pipe_core_stall;
+	t  = t0;
+	if (addr >= DSP_PIPE_LOCAL_LO && addr <= DSP_PIPE_LOCAL_HI)
+	{
+		if (dsp_local_busy_until > t)
+			t = dsp_local_busy_until;
+		dsp_local_busy_until = t + DSP_PIPE_LOCAL_REPEAT;
+		if (isLoad)
+		{
+			dsp_reg_ready[dsp_opcode_second_parameter] = t + DSP_PIPE_LOCAL_LOAD;
+			dsp_reg_ready_ext[dsp_opcode_second_parameter] = 0;
+		}
+		/* Local RAM is clocked at the DSP clock: core time. */
+		if (t > t0)
+		{
+			dsp_pipe_core_stall += (uint32_t)(t - t0);
+			dsp_pipe_stall_total += t - t0;
+		}
+		return;
+	}
+	dsp_pipe_ext_total++;
+	if (!isLoad)
+	{
+		/* Store: wait out every pending load first. */
+		if (dsp_ext_done[0] > t) t = dsp_ext_done[0];
+		if (dsp_ext_done[1] > t) t = dsp_ext_done[1];
+	}
+	else if (dsp_ext_done[0] > t && dsp_ext_done[1] > t)
+	{
+		/* Both slots pending: third load waits for the earlier one. */
+		t = (dsp_ext_done[0] < dsp_ext_done[1]) ? dsp_ext_done[0]
+		                                        : dsp_ext_done[1];
+	}
+	if (dsp_gate_issue_free > t)
+		t = dsp_gate_issue_free;
+	if (t > t0)
+	{
+		dsp_bus_stall += (uint32_t)(t - t0);
+		dsp_pipe_stall_total += t - t0;
+	}
+	cost = bus_arbiter_dsp_access(addr, isLong);
+	done = t + DSP_PIPE_EXT_ISSUE + DSP_PIPE_GRANT_CLKS + cost
+	     + (isLoad ? DSP_PIPE_EXT_RETURN : 0);
+	dsp_gate_issue_free = t + DSP_PIPE_EXT_ISSUE;
+	slot = (dsp_ext_done[0] <= dsp_ext_done[1]) ? 0 : 1;
+	dsp_ext_done[slot] = done;
+	if (isLoad)
+	{
+		dsp_reg_ready[dsp_opcode_second_parameter] = done;
+		dsp_reg_ready_ext[dsp_opcode_second_parameter] = 1;
+	}
+}
+
+/* Which timing model the current timed slice runs: 1 dram_timing
+ * self-cost, 2 the pipeline model.  Latched at DSPExecTimed() entry from
+ * the two options, which only check_variables() changes between
+ * retro_run() calls (the #532 reasoning).  Read only on the timed path;
+ * the untimed DSPExec() loop never touches it. */
+static uint8_t dsp_mem_timed = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define DSP_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER) && _MSC_VER >= 1400
+#define DSP_NOINLINE __declspec(noinline)
+#else
+#define DSP_NOINLINE
+#endif
+
+/* Model on: gateway + scoreboard semantics above (the access runs in
+ * the background).  dram_timing only: the immediate self-cost the GPU
+ * pays in the same configuration (GPU_EXT_ACCESS). */
+static DSP_NOINLINE void DSPMemTimed(uint32_t addr, int isLoad, int isLong)
+{
+	if (dsp_mem_timed == 2)
+		DSPPipeMemAccess(addr, isLoad, isLong);
+	else
+		dsp_bus_stall += bus_arbiter_dsp_access(addr, isLong);
+}
+
+
+/* Cycles to deduct for the instruction that just executed on a timed
+ * slice (dsp_mem_timed != 0).  Kept out of DSPExec's loop so the
+ * untimed path there is exactly the legacy table lookup. */
+static DSP_NOINLINE int32_t DSPTimedCharge(uint32_t index, uint32_t riscScale)
+{
+	uint32_t bus = dsp_bus_stall;
+	int32_t cost;
+
+	if (dsp_mem_timed == 2)
+	{
+		/* Base cost 1 (R1) replaces the legacy table under the model
+		 * -- see the model header.  Core stalls are already in the
+		 * DSP's own cycle domain; bus stalls are wall time and are
+		 * rescaled under risc_clock_scale (bus_arbiter.h contract). */
+		dsp_pipe_clock += 1u + (uint64_t)dsp_bus_stall + dsp_pipe_core_stall;
+		/* Diagnostics (test ABI): what the DSP actually spent. */
+		dsp_pipe_issue_total++;
+		dsp_pipe_ticks_total += 1u + (uint64_t)dsp_bus_stall + dsp_pipe_core_stall;
+		dsp_pipe_prev_dest =
+			(dsp_pipe_flags[index] & 4) ? (uint8_t)dsp_opcode_second_parameter
+			                            : (uint8_t)0xFF;
+		dsp_pipe_prev_flags = dsp_pipe_sets_flags[index];
+		/* DIV runs 16 background ticks; only USE of the quotient
+		 * blocks (R15). */
+		if (index == 21)
+		{
+			dsp_reg_ready[dsp_opcode_second_parameter] =
+				dsp_pipe_clock + DSP_PIPE_DIV_TICKS;
+			dsp_reg_ready_ext[dsp_opcode_second_parameter] = 0;
+		}
+		cost = 1 + (int32_t)dsp_pipe_core_stall;
+	}
+	else
+		cost = dsp_opcode_cycles[index];   /* dram_timing: legacy base */
+	if (bus != 0 && riscScale != 100u)
+	{
+		dsp_stall_scale_accum += bus * riscScale;
+		bus = dsp_stall_scale_accum / 100u;
+		dsp_stall_scale_accum %= 100u;
+	}
+	dsp_bus_stall = 0;
+	dsp_pipe_core_stall = 0;
+	return cost + (int32_t)bus;
+}
 
 
 
@@ -697,70 +1234,91 @@ void DSPWriteLong(uint32_t offset, uint32_t data, uint32_t who/*=UNKNOWN*/)
       {
          case 0x00:
             {
-               uint32_t * preWriteBank = dsp_reg;
-               IMASKCleared = (dsp_flags & IMASK) && !(data & IMASK);
+               /* OR, not assign: a host write to D_FLAGS must not drop
+                * an interrupt DSPSetIRQLine latched for the next
+                * instruction boundary.  Re-checking is always safe --
+                * DSPHandleIRQsNP takes nothing that is masked, disabled
+                * or not latched. */
+               IMASKCleared = IMASKCleared
+                  || ((dsp_flags & IMASK) && !(data & IMASK));
                dsp_flags = (data & ~IMASK) | ((data & IMASK) ? (dsp_flags & IMASK) : 0);
                dsp_flag_z = dsp_flags & 0x01;
                dsp_flag_c = (dsp_flags >> 1) & 0x01;
                dsp_flag_n = (dsp_flags >> 2) & 0x01;
-               DSPUpdateRegisterBanks();
                /* A D_FLAGS store issued by the DSP itself does not retire
                 * until the instruction behind it is already past Read
                 * Operands.  JTRM (docs/jtrm-gpu-dsp.md, "Pipeline") gives
                 * the RISC core four stages -- Decode, Read Operands,
-                * Compute, Write-back -- so this store's write-back lands
-                * a stage after the next instruction has latched its source
-                * registers, and a whole stage after a branch has latched
-                * the target register it needs to steer the fetch.  Two
-                * consequences the register-bank pointer alone cannot
-                * express, both recorded here and honoured by
-                * dsp_opcode_jump and DSPExec:
+                * Compute, Write-back -- and JTRM v8 p.109 (p.59 for the
+                * GPU) warns that "writing a value to the flag bits and
+                * making use of those flag bits in the following
+                * instruction will not work properly due to pipe-lining
+                * effects", asking for at least one other instruction in
+                * between.  So the instruction already in flight behind
+                * the store still runs with the OLD flags:
                 *
-                *  - A `jump (Rn)` in the slot behind the store reads Rn
-                *    from the PRE-store bank.  This is the ISR epilogue
-                *    Wolfenstein 3D's I2S handler uses at $F1B24E:
+                *  - Its register operands, sources AND destination, are in
+                *    the PRE-store bank.  The bank switch is deferred here
+                *    and committed by DSPExec once the delay runs out, so
+                *    nothing per-operand is needed.  Two shipped shapes
+                *    depend on it:
+                *      Wolfenstein 3D's I2S epilogue at $F1B24E
                 *        store  r0,(r1)     ; r1 = $F1A100, clears IMASK
                 *        jump   (r3)        ; r3 = bank-0 return address
-                *    with the main loop running in bank 1 (REGPAGE set).
-                *    Swapping banks inside the store made `jump (r3)` read
-                *    bank 1's uninitialised r3 == 0, so the DSP returned to
-                *    PC $000000, left RAM and stopped feeding LTXD/RTXD --
-                *    the game lost all audio from frame 48 on.
+                *      with its main loop in bank 1 (REGPAGE set): reading
+                *      bank 1's r3 == 0 returned the DSP to PC $000000.
+                *      Music Demo (ScatoLOGIC) entry at $F1B020 (#853)
+                *        store  rX,(rY)     ; D_FLAGS: REGPAGE=1, I2S enable
+                *        movei  #$F1B00C,r31
+                *      whose I2S ISR then does `load (r31),r28` in bank 0:
+                *      writing the movei into bank 1 left bank-0 r31 == 0,
+                *      the first interrupt pushed to $FFFFFFFC and the DSP
+                *      escaped at frame 5.
                 *
                 *  - IMASK is not really clear until the store retires
-                *    either, so the instruction in that same slot still
-                *    runs masked and cannot be preempted.  Wolf3D's outer
-                *    epilogue at $F1B128-$F1B12A has the same store/jump
-                *    shape; letting an I2S interrupt in between the two
-                *    made the handler push the store's own address as the
-                *    return address, so `jump (r4)` ran a slot later than
-                *    it should have and read the wrong bank anyway.
+                *    either, so that same slot still runs masked and cannot
+                *    be preempted.  Wolf3D's outer epilogue at
+                *    $F1B128-$F1B12A has the same store/jump shape; letting
+                *    an I2S interrupt in between the two made the handler
+                *    push the store's own address as the return address.
                 *
-                * The bank pointer itself still swaps immediately, which is
-                * what Doom's epilogue needs: it puts the D_FLAGS store in
-                * the delay slot of `jump (r15)` at $F1B028, so the branch
-                * target at $F1B6B2 -- a `movei` whose write-back follows
-                * the store's -- must land in the NEW bank.
+                * A taken branch commits the switch at its redirect
+                * (dsp_opcode_jump/jr): the inline delay slot is already
+                * the second instruction behind the store, and Doom's
+                * epilogue puts the D_FLAGS store IN the delay slot of
+                * `jump (r15)` at $F1B028, so the branch target at $F1B6B2
+                * -- a `movei` whose write-back follows the store's --
+                * must land in the NEW bank.
                 *
-                * CAVEAT on the derivation: the four-stage pipeline is
-                * documented, but nothing in docs/jtrm-*.md describes the
-                * taken-branch refill cost that lets a delay-slot store
-                * retire before the branch target reads registers, and this
-                * emulator's own dsp_opcode_cycles[] charges jump/jr only 1
-                * cycle.  The rule above is inferred from behaviour: it is
-                * the only composite that satisfies BOTH shipped epilogue
-                * shapes -- Wolf3D's `store; jump (Rn)` needs the old bank
-                * at the jump, Doom's `jump (Rn); store` needs the new bank
-                * at the target -- with two independent code bases as the
-                * evidence.  Revisit if primary JTRM pipeline timing ever
-                * contradicts it. */
+                * WINDOW LENGTH: the store plus ONE instruction
+                * (DSP_FLAGS_RETIRE_DELAY = 2), i.e. JTRM v8's "at least
+                * one other instruction".  The stricter counts -- Software
+                * Reference v2.4 p.46 "two, or four for an indexed STORE",
+                * Hardware Bugs & Warnings #11 "two NOPs" -- are read as
+                * programmer safety margins, not as the modelled latency:
+                * this is the length d220aa2 validated on Wolf3D and Doom,
+                * Music Demo needs exactly one slot, and no title so far
+                * needs a second.  The extra latency of an indexed store
+                * is not modelled.
+                *
+                * CAVEAT on the derivation: nothing in docs/jtrm-*.md
+                * describes the taken-branch refill cost that lets a
+                * delay-slot store retire before the branch target reads
+                * registers, and dsp_opcode_cycles[] charges jump/jr only
+                * 1 cycle.  The branch rule is inferred from behaviour: it
+                * is the only composite that satisfies Wolf3D's
+                * `store; jump (Rn)` and Doom's `jump (Rn); store` at once.
+                * Revisit if primary JTRM pipeline timing contradicts it.
+                *
+                * Host (68K/GPU) writes are not in the DSP pipeline and
+                * switch the bank at once. */
                if (who == DSP)
-               {
-                  dspPreStoreBank = preWriteBank;
                   dspFlagsRetireDelay = DSP_FLAGS_RETIRE_DELAY;
-               }
                else
+               {
+                  DSPUpdateRegisterBanks();
                   dspFlagsRetireDelay = 0;
+               }
                dsp_control &= ~((dsp_flags & CINT04FLAGS) >> 3);
                dsp_control &= ~((dsp_flags & CINT5FLAG) >> 1);
                break;
@@ -905,9 +1463,10 @@ void DSPHandleIRQsNP(void)
 
 	/* IMASK reads clear the moment the D_FLAGS store is decoded, but the
 	 * store has not retired yet -- the instruction behind it is already
-	 * past Read Operands and still runs masked (see DSPWriteLong).  This
-	 * entry point is also reached asynchronously from DSPSetIRQLine, which
-	 * cannot see DSPExec's own hold-off, so re-check here.  Leave the
+	 * past Read Operands and still runs masked (see DSPWriteLong).  DSPExec's
+	 * loop-top caller already waits out the hold-off; this used to be
+	 * reached asynchronously from DSPSetIRQLine too (no longer, #744), and
+	 * stays as a guard for any caller outside that loop.  Leave the
 	 * latch standing in dsp_control and IMASKCleared unconsumed: DSPExec
 	 * dispatches it once the delay expires, at most two slots later.
 	 *
@@ -947,8 +1506,12 @@ void DSPHandleIRQsNP(void)
 	 * to shadow -- retire it rather than let it reach into the handler. */
 	dspFlagsRetireDelay = 0;
 	DSPUpdateRegisterBanks();
-	dspPreStoreBank = dsp_reg;
 
+	/* Bank switch: the pipeline model tracks pending results per
+	 * register number in the CURRENT bank, so dispatching into the
+	 * other bank invalidates it (bounded, see the model header). */
+	if (vjs.gpuPipelineTiming)
+		DSPPipeTimingReset();
 
 	dsp_reg[31] -= 4;
 	dsp_reg[30] = dsp_pc - 2; // -2 because we've executed the instruction already
@@ -969,7 +1532,42 @@ void DSPSetIRQLine(int irqline, int state)
 	if (state)
 	{
 		dsp_control |= mask;
-		DSPHandleIRQsNP();
+		/* Latch now, vector later: the DSP takes the interrupt itself at
+		 * its next instruction boundary (DSPExec's loop-top re-check),
+		 * not here.  JTRM Rev 8 p.38: an interrupt "forces a call" into
+		 * the instruction stream and pushes "the address of the last
+		 * instruction to be executed before the interrupt occurred" --
+		 * it is something the running DSP does, so a stopped DSP takes
+		 * nothing until DSPGO and an event callback must not move the
+		 * PC on its behalf.
+		 *
+		 * Vectoring synchronously from the event (JERRY I2S/PIT
+		 * callbacks run between scheduler slices) made the interrupt
+		 * visible to the 68000 for its entire next slice before the DSP
+		 * had executed a single cycle of the handler.  Club Drive
+		 * (#744) rewrites D_PC to $F1B030 from the 68000 at $807CE8
+		 * while DSPGO=1 (JTRM Rev 8 p.110 only promises D_PC writes
+		 * "whenever the DSP is idle"); when that write landed in the slice right
+		 * after an I2S event it found PC parked on the $F1B010 vector
+		 * with IMASK set, restarted the DSP's init with IMASK still
+		 * set (the init's read-modify-write of D_FLAGS writes the 1
+		 * back), and no interrupt was ever serviced again: LTXD stayed
+		 * 0 forever.  Which I2S phase the HLE boot happened to have
+		 * decided it -- 5 of 97 swept phases were silent, and the BIOS
+		 * boot merely had a lucky one.  For a running DSP the loop-top
+		 * re-check normally runs at the same DSP time the synchronous
+		 * call used to, with the same return address (dsp_pc - 2).  Two
+		 * exceptions: a deferred interrupt waits out an in-flight
+		 * DSP-issued D_FLAGS store (at most one instruction in real
+		 * code, see DSP_FLAGS_RETIRE_DELAY), and a stopped DSP is not
+		 * vectored until DSPGO.
+		 *
+		 * IMASKCleared doubles as "re-check pending interrupts at the
+		 * next boundary"; it already respects the D_FLAGS retire
+		 * hold-off, already gates the #569 idle-loop probe, and is
+		 * already in the savestate, so a latch raised in the last event
+		 * of a frame survives serialization. */
+		IMASKCleared = true;
 	}
 }
 
@@ -1057,6 +1655,27 @@ void DSPReset(void)
 
 	dsp_pc				  = 0x00F1B000;
 	dspgo_poll_count	  = 0;
+	dsp_load_wb_fixups	  = 0;
+	dsp_div_store_fixups  = 0;
+	DSPPipeTimingReset();
+	dsp_pipe_stall_total  = 0;
+	dsp_pipe_ext_total    = 0;
+	dsp_pipe_stall_score  = 0;
+	dsp_pipe_stall_raw    = 0;
+	dsp_pipe_stall_port   = 0;
+	dsp_pipe_stall_flags  = 0;
+	dsp_pipe_stall_extra  = 0;
+	dsp_pipe_issue_total  = 0;
+	dsp_pipe_ticks_total  = 0;
+	{
+		unsigned k;
+		for (k = 0; k < 64; k++)
+		{
+			dsp_pipe_raw_by_op[k]   = 0;
+			dsp_pipe_score_by_op[k] = 0;
+		}
+	}
+	dsp_ldx_slot		  = NULL;
 	dsp_acc				  = 0x00000000;
 	dsp_remain			  = 0x00000000;
 	dsp_modulo			  = 0xFFFFFFFF;
@@ -1079,7 +1698,6 @@ void DSPReset(void)
 	CLR_ZNC;
 	IMASKCleared = false;
 	dspFlagsRetireDelay = 0;
-	dspPreStoreBank = dsp_reg;
 	FlushDSPPipeline();
 	dsp_reset_stats();
 
@@ -1174,18 +1792,21 @@ void DSPSyncToM68K(void)
  *     NOTE: unlike GPUExec, DSPExec has no slice-entry DSPHandleIRQs
  *     call at all.  The only in-loop dispatch is the
  *     `IMASKCleared && dspFlagsRetireDelay == 0` re-check at the top of
- *     DSPExec's loop below, and IMASKCleared is set only by a
- *     store to D_FLAGS (dsp.c:698) -- which the admission rule excludes.
- *     The other entry point, DSPSetIRQLine -> DSPHandleIRQsNP
- *     (dsp.c:925-935), is only ever reached from event callbacks, i.e.
- *     between slices, per (1).  The probe additionally requires
+ *     DSPExec's loop below.  IMASKCleared is set by a store to
+ *     D_FLAGS (dsp.c:698) -- which the admission rule excludes -- or by
+ *     DSPSetIRQLine latching an interrupt (since #744 it no longer
+ *     vectors there itself), reached from event callbacks between
+ *     slices, per (1), or from a D_CTRL DSPINT0 store -- again a store.  The probe additionally requires
  *     IMASKCleared == false and dspFlagsRetireDelay == 0, so neither
  *     the pending-IRQ path nor the D_FLAGS retire countdown is live.
  *
  * (3) The register banks cannot move.  dsp_reg / dsp_alternate_reg are
  *     repointed only by DSPUpdateRegisterBanks(), reachable from a
- *     D_FLAGS write (dsp.c:756) or from taking an interrupt
- *     (dsp.c:911) -- both excluded by (2).  The probe records the bank
+ *     D_FLAGS write (dsp.c:756), from taking an interrupt
+ *     (dsp.c:911), or from retiring a DSP-issued D_FLAGS store (the
+ *     DSPExec countdown and the jump/jr redirect, #853) -- all excluded
+ *     by (2), the last because it needs dspFlagsRetireDelay != 0.  The
+ *     probe records the bank
  *     pointer at the first snapshot and re-checks it at the third.
  *
  * (4) DSP-side reads are pure.  The HLE sound-engine auto-ack in
@@ -1218,13 +1839,28 @@ void DSPSyncToM68K(void)
  * ---- ADMISSION RULE ------------------------------------------------
  *
  * Candidate: a TAKEN backward (or self-targeting) `jr` whose target is
- * at most 8 words behind, with the whole body inside DSP local RAM.
+ * at most 15 words behind (the jr's full reach), with the whole body
+ * inside DSP local RAM.
  * Body = target .. jr inclusive, plus the inlined delay-slot
  * instruction.  Static decode (register-independent) requires:
  *   - every opcode on the whitelist below (no store of any kind, no
- *     accumulator/latency opcode, no second branch);
- *   - the decode walk lands exactly on the jr, so the body really is
- *     straight-line (movei carries a 32-bit immediate, i.e. 3 words);
+ *     accumulator/latency opcode, no `jump`), except that the body may
+ *     contain EXIT branches: a `jr` before the loop-closing one whose
+ *     target lies past the closing jr's delay slot (#952 -- Cybermorph
+ *     polls two bits of a register with `btst ; jr NE,out ; nop ;
+ *     btst ; jr EQ,head`).  An exit that is never taken leaves the
+ *     body straight-line; the probe proves it was not taken (see the
+ *     EXIT-BRANCH CHECK in DSPIdleLoopProbe) and the fixed-point proof
+ *     below then proves it never will be;
+ *   - or ONE internal forward jr instead of exits (#952, Iron Soldier 2:
+ *     `sub r31,r28 ; jr NN,+2 ; sharq #2,r28 ; addq #31,r28`), whose
+ *     target is an instruction after its delay slot and at most the
+ *     closing jr, and whose delay slot is neither a movei nor a jr.  It
+ *     splits the body into two routes, which the probe tells apart (see
+ *     the INTERNAL-BRANCH CHECK); the fixed-point proof below makes it
+ *     go the same way on every iteration;
+ *   - the decode walk lands exactly on the jr, so every instruction is
+ *     decoded (movei carries a 32-bit immediate, i.e. 3 words);
  *   - no movei in the delay slot (its immediate would be fetched from
  *     past the branch).
  * Register-dependent checks are deliberately deferred to the third
@@ -1249,20 +1885,23 @@ void DSPSyncToM68K(void)
  *     as the delta of `cycles`, never recomputed from
  *     dsp_opcode_cycles[] -- the inlined delay slot is not charged);
  *   - likewise the measured dsp_exec_opcode_count delta;
- *   - that measured opcode delta equals idleBodyCount + 1 EXACTLY, which
- *     is the count only a straight-line traversal of the decoded body
- *     can produce -- this is the executed-path check, see the comment at
- *     the test itself;
+ *   - that measured opcode delta, together with the number of taken jrs
+ *     per iteration, matches a route through the decoded body EXACTLY
+ *     (idleBodyCount + 1 with one taken jr; with an internal jr, also
+ *     K fewer with two) -- this is the executed-path check, see the
+ *     comment at the test itself;
  *   - every register with a NONZERO per-iteration delta is read and
  *     written only by an addqt/subqt whose destination is that same
- *     register.
+ *     register, or by an addq/subq onto itself whose flags are dead:
+ *     fully overwritten on every route before anything reads a flag
+ *     (dsp_idle_flags_dead).
  *
  * That last rule is what makes the branch unable to flip.  It is
  * strictly stronger than "the last flag-setting instruction reads only
- * zero-delta registers": addqt/subqt are the only admitted opcodes that
- * write no flags (dsp_opcode_addqt/subqt above), so any flag-setting
- * instruction is forced to read zero-delta operands, AND so is every
- * load base and every shift/rotate count.  Proof that the loop is then
+ * zero-delta registers": addqt/subqt write no flags, and a dead-flag
+ * addq/subq writes flags no instruction ever reads, so every flag value
+ * that IS read comes from zero-delta operands, AND so does every load
+ * base and every shift/rotate count.  Proof that the loop is then
  * affine forever: memory is constant by the theorem, so with all
  * zero-delta registers holding their S1 values and the flags holding
  * their S1 values, every instruction that does not touch a counter
@@ -1270,6 +1909,10 @@ void DSPSyncToM68K(void)
  * zero-delta registers stay put -- while each counter register is only
  * ever incremented by a constant.  So iteration k's state is
  * S1 + (k-1)*delta for all k, and the branch condition never changes.
+ * The same holds at every point INSIDE the body, so an exit jr sees the
+ * same flags on every iteration: not taken from S1 to S2 (the probe
+ * checks that) means not taken on any extrapolated iteration either, and
+ * an internal jr goes the same way as it did from S1 to S2.
  *
  * Then n = (cycles_remaining / cost) - 1 (always leave one full
  * iteration to execute normally), reg += n*delta, cycles -= n*cost,
@@ -1284,12 +1927,13 @@ void DSPSyncToM68K(void)
  * state is re-derived from scratch inside each DSPExec call.
  */
 
-/* Longest body accepted, in 16-bit words (jr offset range [-8,-1]).
- * Belt-and-braces only: the caller's `pcThis - dsp_pc <= 14` filter
- * already caps [head, jr) at 7 words, so this bound never binds. */
-#define DSP_IDLE_MAX_BODY	8
-/* Body instruction slots: <= 7 before the jr, plus the delay slot. */
-#define DSP_IDLE_MAX_INSN	10
+/* Longest body accepted, in instructions before the closing jr.  The
+ * caller's `pcThis - dsp_pc <= 30` filter is the jr's full backward reach
+ * (offset -16), which caps [head, jr) at 15 words (#952: Iron Soldier 2's
+ * wait loop is 12), so this bound never binds. */
+#define DSP_IDLE_MAX_BODY	15
+/* Body instruction slots: <= 15 before the jr, plus the delay slot. */
+#define DSP_IDLE_MAX_INSN	16
 /* Per-slice reject memo: without it a loop that fails the fixed-point
  * test would be re-probed every three iterations for the whole slice. */
 #define DSP_IDLE_MEMO		16
@@ -1318,6 +1962,14 @@ uint32_t dsp_idle_skip_opcodes = 0;		/* opcodes NOT interpreted -- the
 										 * over a skip on purpose, so it does
 										 * NOT show the saving. */
 
+/* Every taken `jr`, counted inside dsp_opcode_jr's taken branch rather
+ * than in DSPExec's loop: a test there changed the loop's code generation
+ * and cost Iron Soldier 2 +0.7% host instructions per frame (#952).  Here
+ * it measured +0.35% on Iron Soldier 2 (jr-heavy DSP, no idle skip to win
+ * back) and +0.09% on Doom.  Only differences are read, so it never needs
+ * a reset. */
+static uint32_t  dsp_jr_taken;
+
 static int       idleProbeStage;		/* 0 = none, 1 = have S0, 2 = have S1 */
 static uint32_t  idleProbeHead;
 static uint32_t  idleProbeJr;
@@ -1325,6 +1977,9 @@ static uint32_t *idleProbeBank;			/* dsp_reg at S0 -- see theorem (3) */
 static int32_t   idleProbeCyc0, idleProbeCyc1;
 static uint32_t  idleProbeOpc0, idleProbeOpc1;
 static uint32_t  idleProbeS0[64], idleProbeS1[64];
+static uint32_t  idleProbeJrt0, idleProbeJrt1;	/* dsp_jr_taken at S0/S1 */
+static uint64_t  idleProbeLdxFix;		/* dsp_load_wb_fixups at S0 */
+static uint64_t  idleProbeDivFix;		/* dsp_div_store_fixups at S0 */
 static uint8_t   idleProbeFz0, idleProbeFn0, idleProbeFc0;
 static uint8_t   idleProbeFz1, idleProbeFn1, idleProbeFc1;
 
@@ -1333,11 +1988,23 @@ static uint8_t   idleBodyP1[DSP_IDLE_MAX_INSN];
 static uint8_t   idleBodyP2[DSP_IDLE_MAX_INSN];
 static uint32_t  idleBodyImm[DSP_IDLE_MAX_INSN];
 static int       idleBodyCount;
+/* The body's one INTERNAL forward jr (#952), or -1: idleIntJr is its body
+ * index, and [idleIntFrom, idleIntTo) the body indices it jumps over when
+ * taken (its delay slot, idleIntJr + 1, runs on both routes). */
+static int       idleIntJr;
+static int       idleIntFrom, idleIntTo;
 
 static uint32_t  idleMemoHead[DSP_IDLE_MEMO];
 static uint32_t  idleMemoJr[DSP_IDLE_MEMO];
 static int       idleMemoCount;
 static int       idleMemoNext;
+/* The memo entry hit or added last.  Only trusted while idleMemoCount is
+ * nonzero: it is written together with a memo insert or hit, so after the
+ * per-slice memo reset it cannot name a loop until the memo holds that
+ * loop again.  Lets the common case -- the same rejected loop coming
+ * round again -- skip the scan (#952: probing every jr up to 15 words
+ * back cost Doom +0.25% host instructions without it). */
+static uint32_t  idleMemoLastHead, idleMemoLastJr;
 
 /* Opcode whitelist.  Admit only what has been reasoned about; anything
  * absent is rejected, including every store (45/46/47/49/50/60/61), the
@@ -1371,7 +2038,10 @@ static int dsp_idle_op_admitted(uint32_t idx)
 	 * PC-modifying opcode but the loop-closing jr itself is load-bearing
 	 * for the executed-path check below (idleBodyCount forces exactly
 	 * one route from head to jrAddr), not only for the store-freedom
-	 * this whitelist was originally written to guarantee. */
+	 * this whitelist was originally written to guarantee.  The two
+	 * exceptions, forward exit jrs and one internal forward jr, are
+	 * admitted by dsp_idle_decode itself and backed by the probe's
+	 * EXIT-BRANCH CHECK. */
 	default:
 		return 0;
 	}
@@ -1446,6 +2116,7 @@ static int dsp_idle_operands(uint32_t idx, uint32_t p1, uint32_t p2,
 		src[(*nsrc)++] = cur + (int)p1;
 		*dst = cur + (int)p2;
 		return 1;
+	case 53:								/* exit jr -- reads flags only */
 	case 57:								/* nop */
 		return 1;
 	default:
@@ -1459,7 +2130,11 @@ static int dsp_idle_memo_hit(uint32_t head, uint32_t jr)
 
 	for (i = 0; i < idleMemoCount; i++)
 		if (idleMemoHead[i] == head && idleMemoJr[i] == jr)
+		{
+			idleMemoLastHead = head;
+			idleMemoLastJr   = jr;
 			return 1;
+		}
 	return 0;
 }
 
@@ -1469,6 +2144,8 @@ static void dsp_idle_memo_reject(uint32_t head, uint32_t jr)
 		return;
 	idleMemoHead[idleMemoNext] = head;
 	idleMemoJr[idleMemoNext]   = jr;
+	idleMemoLastHead = head;
+	idleMemoLastJr   = jr;
 	idleMemoNext = (idleMemoNext + 1) % DSP_IDLE_MEMO;
 	if (idleMemoCount < DSP_IDLE_MEMO)
 		idleMemoCount++;
@@ -1479,11 +2156,14 @@ static void dsp_idle_memo_reject(uint32_t head, uint32_t jr)
 static int dsp_idle_decode(uint32_t head, uint32_t jrAddr)
 {
 	uint32_t pc = head;
+	uint32_t pcAt[DSP_IDLE_MAX_INSN];
+	uint32_t intTarget = 0;
 	uint16_t op;
 	uint32_t idx;
-	int n = 0;
+	int n = 0, exits = 0, j;
 
 	idleBodyCount = 0;
+	idleIntJr = -1;
 
 	while (pc < jrAddr)
 	{
@@ -1491,8 +2171,33 @@ static int dsp_idle_decode(uint32_t head, uint32_t jrAddr)
 			return 0;
 		op  = DSP_IDLE_FETCH(pc);
 		idx = (uint32_t)(op >> 10);
-		if (!dsp_idle_op_admitted(idx))
+		if (idx == 53)
+		{
+			/* A jr before the closing one is either an EXIT branch,
+			 * landing past the closing jr's delay slot, or the body's one
+			 * INTERNAL forward branch (#952, Iron Soldier 2), landing on
+			 * an instruction after its own delay slot and no later than
+			 * the closing jr.  Anything else -- backward, onto its own
+			 * delay slot or onto the closing jr's -- would make a route
+			 * around the loop the probe cannot account for. */
+			int32_t off = (int32_t)((op >> 5) & 0x1F);
+			uint32_t target;
+			if (off & 0x10)
+				off -= 0x20;
+			target = pc + 2 + (uint32_t)(off * 2);
+			if (target > jrAddr + 2)
+				exits++;
+			else if (idleIntJr < 0 && target >= pc + 6 && target <= jrAddr)
+			{
+				idleIntJr = n;
+				intTarget = target;
+			}
+			else
+				return 0;
+		}
+		else if (!dsp_idle_op_admitted(idx))
 			return 0;
+		pcAt[n] = pc;
 		idleBodyIdx[n] = (uint8_t)idx;
 		idleBodyP1[n]  = (uint8_t)((op >> 5) & 0x1F);
 		idleBodyP2[n]  = (uint8_t)(op & 0x1F);
@@ -1513,6 +2218,32 @@ static int dsp_idle_decode(uint32_t head, uint32_t jrAddr)
 	if (pc != jrAddr)						/* decode fell out of step */
 		return 0;
 
+	if (idleIntJr >= 0)
+	{
+		/* Exit and internal branches together would let a taken exit
+		 * plus a `jump` back show the same taken-jr count as a taken
+		 * internal skip, which is what the probe tells them apart by. */
+		if (exits)
+			return 0;
+		/* Its delay slot must be in the body and be neither a movei
+		 * (immediate fetched past the branch) nor another jr. */
+		if (idleIntJr + 1 >= n || idleBodyIdx[idleIntJr + 1] == 38
+		    || idleBodyIdx[idleIntJr + 1] == 53)
+			return 0;
+		/* The target must start an instruction, not a movei immediate;
+		 * the closing jr itself counts as index n (the join then falls
+		 * just before its delay slot, which is the same thing). */
+		idleIntFrom = idleIntJr + 2;
+		idleIntTo   = -1;
+		if (intTarget == jrAddr)
+			idleIntTo = n;
+		for (j = idleIntFrom; j < n; j++)
+			if (pcAt[j] == intTarget)
+				idleIntTo = j;
+		if (idleIntTo <= idleIntFrom)		/* not a start, or skips nothing */
+			return 0;
+	}
+
 	/* The inlined delay slot at jr+2 runs on every iteration too.  A
 	 * movei there would fetch its immediate from past the branch, so
 	 * reject it rather than model it. */
@@ -1530,6 +2261,56 @@ static int dsp_idle_decode(uint32_t head, uint32_t jrAddr)
 	return 1;
 }
 
+/* Is the Z/N/C written by body instruction j dead -- overwritten in full
+ * on every route before any instruction reads a flag?  Lets a counter
+ * use the flag-setting addq/subq (#952: Iron Soldier 2's `addq #1,r19`,
+ * whose flags `sub r31,r28` replaces two instructions later), since flags
+ * that are never read cannot carry the counter's growth anywhere.
+ *
+ * Flag behavior is taken from the dsp_opcode_* bodies, not assumed:
+ *   - write all of Z, N and C without reading a flag ("killers"):
+ *     add addq sub subq neg abs shlq shrq sharq ror rorq cmp cmpq;
+ *   - read no flag, so the scan passes them: addqt subqt (write none),
+ *     and or xor not bset bclr (Z and N only), btst (Z only), the moves,
+ *     movei, the loads and nop;
+ *   - everything else ends the scan as a reader: the internal jr,
+ *     addc / subc (read C), and sat16s, treated as a reader rather than
+ *     audited.
+ * The closing jr reads the flags too.  It has no entry of its own in
+ * idleBodyIdx, but its delay slot is the last entry, so the scan stops
+ * short of that slot: a killer there runs after the branch has already
+ * read the counter's flags, and the scan never wraps.
+ * A killer inside the internal jr's skippable region does not count for
+ * an instruction ahead of that region: the taken route never runs it. */
+static int dsp_idle_flags_dead(int j)
+{
+	int k, overRegion = (idleIntJr >= 0 && j < idleIntFrom);
+
+	for (k = j + 1; k < idleBodyCount - 1; k++)
+	{
+		if (k == idleIntJr)
+			return 0;
+		switch (idleBodyIdx[k])
+		{
+		case  0: case  2: case  4: case  6: case  8:
+		case 22: case 24: case 25: case 27:
+		case 28: case 29: case 30: case 31:
+			if (overRegion && k >= idleIntFrom && k < idleIntTo)
+				break;
+			return 1;
+		case  3: case  7: case  9: case 10: case 11:
+		case 12: case 13: case 14: case 15:
+		case 34: case 35: case 36: case 37: case 38:
+		case 39: case 40: case 41: case 43: case 44:
+		case 57: case 58: case 59:
+			break;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
 /* Register-dependent half of the admission rule, run at S2 where the
  * head state is provably steady.  Walks the body tracking each
  * register's known value so a load base written earlier in the same body
@@ -1539,8 +2320,9 @@ static int dsp_idle_check_body(const uint32_t *delta, int cur, int alt)
 {
 	uint32_t kval[64];
 	uint8_t  kok[64];
+	uint64_t skipped = 0;		/* registers written in the skippable region */
 	int src[3];
-	int nsrc, dst, s, j, i;
+	int nsrc, dst, s, j, i, counter;
 	uint32_t idx, p1, p2, ea;
 
 	for (i = 0; i < 32; i++)
@@ -1557,20 +2339,34 @@ static int dsp_idle_check_body(const uint32_t *delta, int cur, int alt)
 		p1  = idleBodyP1[j];
 		p2  = idleBodyP2[j];
 
+		/* Join after the internal jr's skippable region: the taken route
+		 * did not run it, so nothing it wrote is known any more.  Its own
+		 * instructions are still checked below as if they ran -- the
+		 * not-taken route does run them. */
+		if (j == idleIntTo && idleIntJr >= 0)
+			for (i = 0; i < 64; i++)
+				if (skipped & ((uint64_t)1 << i))
+					kok[i] = 0;
+
 		if (!dsp_idle_operands(idx, p1, p2, cur, alt, src, &nsrc, &dst))
 			return 0;
+		if (dst >= 0 && idleIntJr >= 0 && j >= idleIntFrom && j < idleIntTo)
+			skipped |= (uint64_t)1 << dst;
 
 		/* A register whose per-iteration delta is nonzero is a pure
 		 * counter: it may only be read, and only be written, by an
 		 * addqt/subqt targeting itself.  Those two are the only
 		 * admitted opcodes that touch no flag, so this forbids a
 		 * growing value from reaching a compare, a load address, a
-		 * shift count or anything else. */
+		 * shift count or anything else.  addq/subq onto itself also
+		 * qualify when the flags they write are dead
+		 * (dsp_idle_flags_dead, #952). */
+		counter = (idx == 3 || idx == 7)
+		       || ((idx == 2 || idx == 6) && dsp_idle_flags_dead(j));
 		for (s = 0; s < nsrc; s++)
-			if (delta[src[s]] != 0
-			    && !((idx == 3 || idx == 7) && src[s] == dst))
+			if (delta[src[s]] != 0 && !(counter && src[s] == dst))
 				return 0;
-		if (dst >= 0 && delta[dst] != 0 && !(idx == 3 || idx == 7))
+		if (dst >= 0 && delta[dst] != 0 && !counter)
 			return 0;
 
 		/* Loads: the effective address must be provably plain RAM. */
@@ -1680,8 +2476,14 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 {
 	uint32_t delta[64];
 	int32_t  cost, n;
-	uint32_t opcost;
+	uint32_t opcost, jrt;
 	int      cur, alt, i;
+
+	/* The same rejected loop again, with no probe in flight: exactly what
+	 * the memo check below would conclude, minus the scan. */
+	if (idleProbeStage == 0 && idleMemoCount != 0
+	    && head == idleMemoLastHead && jrAddr == idleMemoLastJr)
+		return cycles;
 
 	/* Whole body -- including the delay slot and its trailing byte --
 	 * must sit in DSP local SRAM, so every fetch is a pure dsp_ram_8
@@ -1726,9 +2528,12 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		idleProbeFc0   = dsp_flag_c;
 		idleProbeCyc0  = cycles;
 		idleProbeOpc0  = dsp_exec_opcode_count;
+		idleProbeJrt0  = dsp_jr_taken;
 		idleProbeHead  = head;
 		idleProbeJr    = jrAddr;
 		idleProbeBank  = dsp_reg;
+		idleProbeLdxFix = dsp_load_wb_fixups;
+		idleProbeDivFix = dsp_div_store_fixups;
 		idleProbeStage = 1;
 		return cycles;
 	}
@@ -1741,6 +2546,7 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		idleProbeFc1   = dsp_flag_c;
 		idleProbeCyc1  = cycles;
 		idleProbeOpc1  = dsp_exec_opcode_count;
+		idleProbeJrt1  = dsp_jr_taken;
 		idleProbeStage = 2;
 		return cycles;
 	}
@@ -1755,6 +2561,18 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	    || idleProbeFc1 != idleProbeFc0
 	    || dsp_flag_z != idleProbeFz0 || dsp_flag_n != idleProbeFn0
 	    || dsp_flag_c != idleProbeFc0)
+	{
+		dsp_idle_memo_reject(head, jrAddr);
+		return cycles;
+	}
+
+	/* Issue #811: dsp_idle_check_body models a load followed by an
+	 * overwrite of its target in program order (the overwrite wins), but
+	 * the interpreter now lets the external load data land last.  A loop
+	 * in which that fired is not the loop the dataflow proof describes.
+	 * Same for a divide whose indexed store wrote the pre-divide value. */
+	if (dsp_load_wb_fixups != idleProbeLdxFix
+	      || dsp_div_store_fixups != idleProbeDivFix)
 	{
 		dsp_idle_memo_reject(head, jrAddr);
 		return cycles;
@@ -1814,8 +2632,38 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	 * array.)  Any other route from one arrival to the next must execute
 	 * the whole body AND at least one further instruction to get back,
 	 * so it costs strictly more.  Requiring exact equality therefore
-	 * admits the straight-line traversal and nothing else. */
-	if (opcost != (uint32_t)idleBodyCount + 1)
+	 * admits the straight-line traversal and nothing else.
+	 *
+	 * EXIT-BRANCH CHECK (#952).  That argument needs a branch-free body.
+	 * With an exit jr in it, a taken exit can leave, run undecoded code
+	 * (a store) and come back through a `jump` to the closing jr with
+	 * exactly the straight-line opcode count -- dsp_idle_probe_falsify
+	 * program D is such a route.  So also require that each probe
+	 * iteration took exactly ONE jr, the closing one: a taken exit is a
+	 * taken jr and would make it two.  With every exit untaken, the body
+	 * is straight-line again and the count argument above applies.
+	 *
+	 * INTERNAL-BRANCH CHECK (#952).  With the body's one internal jr
+	 * (exits then excluded by the decoder) there are exactly two routes,
+	 * F = idleBodyCount + 1:
+	 *     internal not taken:  1 taken jr,  F opcodes
+	 *     internal taken:      2 taken jrs, F - K opcodes
+	 * (K = idleIntTo - idleIntFrom; the delay slot is charged once either
+	 * way, by DSPExec's loop or inline by dsp_opcode_jr).  Both iterations
+	 * must show the same pair, and it must be one of these two.  Any
+	 * other route has to fall through the closing jr (the only way out
+	 * without a taken jr), so it runs one full pass (at least F - K, or F
+	 * with the internal untaken), a transfer back plus its delay slot
+	 * (+2), and the closing jr plus its slot again (+2) -- and leaving can
+	 * only ADD taken jrs.  So a detour showing 1 taken jr took no internal
+	 * branch and costs >= F + 4, and one showing 2 costs >= F - K + 4:
+	 * never equal to the legal pair with the same count. */
+	jrt = idleProbeJrt1 - idleProbeJrt0;
+	if (dsp_jr_taken - idleProbeJrt1 != jrt
+	    || !((jrt == 1 && opcost == (uint32_t)idleBodyCount + 1)
+	         || (jrt == 2 && idleIntJr >= 0
+	             && opcost == (uint32_t)(idleBodyCount + 1
+	                                     - (idleIntTo - idleIntFrom)))))
 	{
 		dsp_idle_memo_reject(head, jrAddr);
 		return cycles;
@@ -1871,204 +2719,40 @@ static int32_t DSPIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 
 /* DSP execution core */
 
+static DSP_NOINLINE void DSPExecTimed(int32_t cycles);
+static DSP_NOINLINE void DSPExecUntimed(int32_t cycles);
+#if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_DSP_HOOK)
+static DSP_NOINLINE void DSPExecUntimedArmed(int32_t cycles);
+#endif
+
+/* Timing models (pipeline or dram_timing) run a separate loop, picked
+ * once per call, so the untimed loop below and the opcode handlers it
+ * dispatches are exactly develop's (issue #313 / #892).  The untimed loop
+ * is itself built twice, with and without the GDB breakpoint test (issue
+ * #1054, see dsp_exec_untimed.h), so the default path carries no debugger
+ * code.  All loops are out of line so none can merge into, or
+ * re-allocate, another. */
 void DSPExec(int32_t cycles)
 {
-	int idleSkipActive;
-	int gdbArmedSlice;
-
-#ifdef DSP_SINGLE_STEPPING
-	if (dsp_control & 0x18)
-	{
-		cycles = 1;
-		dsp_control &= ~0x10;
-	}
+	if (vjs.gpuPipelineTiming || busArbiter.enabled)
+		DSPExecTimed(cycles);
+#if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_DSP_HOOK)
+	else if (gdbArmedDSP)
+		DSPExecUntimedArmed(cycles);
 #endif
-	/* No return between here and VJP_LEAVE (perf_iface.h). */
-	VJP_ENTER(VJP_DSP);
+	else
+		DSPExecUntimed(cycles);
+}
 
-	dsp_releaseTimeSlice_flag = 0;
-
-	/* Same shape as GPUExec's cached locals (issue #532): a hot global
-	 * read per emulated instruction with an opaque opcode call in
-	 * between.  Measured (issue #652): this removes part of the DSP's
-	 * share of the GDB hook cost; ~2%% remains and is NOT explained --
-	 * see docs/gdb-stub-design.md.  Only GDBHalt() can re-arm inside a
-	 * slice. */
-	gdbArmedSlice = gdbArmedDSP;
-	dsp_in_exec++;
-
-	/* Idle-loop fast-forward gates (issue #569).  Every one of these adds
-	 * per-instruction state the affine extrapolation does not model, so
-	 * any of them turns the whole thing off:
-	 *   - vjs.riscIdleSkip: the user-facing core option itself;
-	 *   - blitMemoMode / blitMemoRecording: the JaguarRead and JaguarWrite
-	 *     families note reads and writes for the memo (blit_memo.h:64-65,
-	 *     src/core/jaguar.c:1139), and skipping loads would change what
-	 *     the memo records;
-	 *   - riscClockScalePct != 100: strictly speaking this one is
-	 *     conservative rather than necessary -- SCALE_RISC_CYCLES is
-	 *     applied where the budget is handed out (jaguar.c), not inside
-	 *     DSPExec, so `cycles` here is already in the same currency the
-	 *     measured per-iteration cost was charged in.  It stays because
-	 *     the overclock presets (#378) are themselves an accuracy
-	 *     trade-off already under investigation, and stacking a second
-	 *     non-stock execution path underneath them is not something this
-	 *     change should do unasked;
-	 *   - busArbiter.enabled (the dram_timing option): bus occupancy is
-	 *     accounted per access.  Belt-and-braces here -- dsp.c never
-	 *     touches busArbiter and JaguarReadLong charges it only for
-	 *     `who == OP` -- but a DSP-side arbiter charge added later must
-	 *     not silently invalidate this;
-	 *   - vjs.gpuPipelineTiming: the DSP has no pipeline-timing mode of
-	 *     its own (DSPExecP/DSPExecP2 are declared in dsp.h but never
-	 *     called), and this is the only pipeline-timing switch the
-	 *     frontend exposes -- a user who turns it on has asked for
-	 *     accuracy over speed, so honour it for the DSP too;
-	 *   - DSP_CTRL single-step / single-go: the slice is one instruction;
-	 *   - vjtrace armed or a memory watch installed (VJ_TRACE builds
-	 *     only): VJT_PCHIST_DSP in this loop and VJT_WATCH_RD on the
-	 *     DRAM read path are per-instruction / per-read side effects.
-	 *     This has to be a RUNTIME check, not `#ifdef VJ_TRACE`: the
-	 *     whole test ABI is built with -DVJ_TRACE (Makefile:158-161),
-	 *     so a compile-time gate would make every headless harness --
-	 *     including the A/B that proves this exact -- silently measure
-	 *     a disabled feature.  Both flags default off, so the cost is
-	 *     two loads per slice on trace builds and nothing at all on
-	 *     release builds. */
-	idleSkipActive = vjs.riscIdleSkip
-	              && !blitMemoMode && !blitMemoRecording
-	              && riscClockScalePct == 100
-	              && !busArbiter.enabled
-	              && !vjs.gpuPipelineTiming
-	              && !(dsp_control & 0x18);
-#ifdef VJ_TRACE
-	if (vjtrace_armed || vjtrace_nwatch)
-		idleSkipActive = 0;
-#endif
-#if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_IDLE_GATE)
-	/* GDB stub (issue #652): DSPIdleLoopProbe() extrapolates the PC
-	 * forward over many idle-loop iterations without visiting each one,
-	 * exactly the class of per-instruction side effect the #569 idle-skip
-	 * gate list above already disables for (blit memo, busArbiter,
-	 * vjtrace watch). A DSP breakpoint or pending step would be stepped
-	 * clean over. This is a RUNTIME check, same reasoning as the VJ_TRACE
-	 * block above: gdbArmedDSP defaults to 0 and costs one load + branch
-	 * when nothing is armed. VJ_GDB_STUB_DISABLE_HOOKS exists only for
-	 * the Phase 2 A/B perf measurement. */
-	if (gdbArmedDSP)
-		idleSkipActive = 0;
-#endif
-	/* Probe + reject memo are re-derived from scratch every call, so
-	 * nothing here reaches a savestate and nothing survives a slice. */
-	idleProbeStage = 0;
-	idleMemoCount  = 0;
-	idleMemoNext   = 0;
-
-	while (cycles > 0 && DSP_RUNNING)
-	{
-      uint16_t opcode;
-      uint32_t index;
-      uint32_t pcThis;
-#ifdef VJ_TRACE
-      VJT_PCHIST_DSP(dsp_pc);
-#endif
-
-		/* If IMASK was cleared, see if any other interrupts are pending --
-		 * but not until the D_FLAGS store that cleared it has retired, so
-		 * the instruction still in the pipeline behind it (typically the
-		 * epilogue's `jump` back to the interrupted code) runs first. */
-		if (IMASKCleared && dspFlagsRetireDelay == 0)
-		{
-			DSPHandleIRQsNP();
-			IMASKCleared = false;
-		}
-
-		/* PC escape bail-out.  When the DSP PC has wandered into a
-		 * region that doesn't contain executable code -- register
-		 * space at $F00000-$F1FFFF outside DSP local SRAM, or the
-		 * unmapped territory above $E40000 -- every "fetched opcode"
-		 * is bus-default 0xFFFF garbage that decodes to a near-zero-
-		 * cost opcode.  The inner loop then burns the entire
-		 * timeslice without making progress, hanging the frontend.
-		 *
-		 * Wolf3D headless triage caught this in v2.3.0: the runtime
-		 * watchdog logged `dsp_pc_escape pc=$00FFF004E8` (PC top-byte
-		 * corrupted) and the harness wedged for 12+ minutes per
-		 * frame.  An earlier dsp-diag snapshot showed PC=$0006EE in
-		 * RAM at frame 48 -- that's the upstream bug (separate from
-		 * this bail-out: $0006EE is *valid* RAM and decodes to real
-		 * opcodes; it's where the DSP eventually drifts INTO bad
-		 * territory that triggers the wedge).  Drain cycles here and
-		 * let the runtime watchdog (src/core/crash_detect.c) log the
-		 * actual escape PC.  DSP_RUNNING is left alone so games that
-		 * legitimately stop the DSP via DSPGO=0 are unaffected.
-		 *
-		 * Valid execution regions match JaguarReadX address decoding
-		 * (src/core/jaguar.c): anything <= $E3FFFF (main RAM mirrored
-		 * 4x for the bottom 8MB, cart ROM, boot ROM) plus DSP local
-		 * SRAM.  Earlier versions of this check used `<= 0x1FFFFF`
-		 * and would have false-flagged DSP code running from a RAM
-		 * mirror at $200000-$7FFFFF or from cart ROM at $800000+.
-		 * Caught by Copilot review on PR #182. */
-		if (!((dsp_pc <= 0x00E3FFFF) ||
-		      (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000)))
-		{
-			cycles = 0;
-			break;
-		}
-
-		pcThis = dsp_pc;
+#define DSP_UNTIMED_NAME DSPExecUntimed
+#define DSP_UNTIMED_GDB  0
+#include "dsp_exec_untimed.h"
 
 #if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_DSP_HOOK)
-		/* GDB stub (issue #652): one load of a hot global, one
-		 * never-taken branch when no DSP breakpoint/step is armed -- see
-		 * docs/gdb-stub-design.md "Breakpoint detection". GDBHalt()
-		 * blocks in place (does not unwind this loop) until the client
-		 * continues, steps, or disconnects. VJ_GDB_STUB_DISABLE_HOOKS
-		 * exists only for the Phase 2 A/B perf measurement -- see the
-		 * comment in src/core/jaguar.c's M68KInstructionHook(). */
-		if (gdbArmedSlice && GDBCheckPC(GDB_TGT_DSP, pcThis))
-		{
-			GDBHalt(GDB_TGT_DSP, GDB_STOP_BREAKPOINT, pcThis);
-			gdbArmedSlice = gdbArmedDSP;
-		}
+#define DSP_UNTIMED_NAME DSPExecUntimedArmed
+#define DSP_UNTIMED_GDB  1
+#include "dsp_exec_untimed.h"
 #endif
-
-		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000)
-		{
-			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
-			opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
-		}
-		else
-			opcode = DSPReadWord(dsp_pc, DSP);
-		index = opcode >> 10;
-		dsp_opcode_first_parameter = (opcode >> 5) & 0x1F;
-		dsp_opcode_second_parameter = opcode & 0x1F;
-		dsp_pc += 2;
-		dsp_exec_opcode_count++;
-		dsp_executeOpcode(index);
-		cycles -= dsp_opcode_cycles[index];
-
-		/* Idle-loop fast-forward (issue #569).  A taken `jr` that landed
-		 * on or behind its own address, at most 8 words back, is the only
-		 * candidate; the unsigned difference rejects a not-taken jr
-		 * (pc = pcThis + 2) and every forward branch in one compare. */
-		if (idleSkipActive && index == 53
-		    && (uint32_t)(pcThis - dsp_pc) <= 14)
-			cycles = DSPIdleLoopProbe(cycles, dsp_pc, pcThis);
-
-		/* Age out a D_FLAGS store once the instruction that was already
-		 * behind it in the pipeline has run (see DSPWriteLong, D_FLAGS
-		 * case).  Retiring re-opens interrupt recognition and stops
-		 * dsp_opcode_jump reaching for the pre-store bank. */
-		if (dspFlagsRetireDelay)
-			dspFlagsRetireDelay--;
-	}
-
-	dsp_in_exec--;
-
-	VJP_LEAVE(VJP_DSP);
-}
 
 INLINE static void dsp_executeOpcode(uint32_t index)
 {
@@ -2266,20 +2950,25 @@ INLINE static void dsp_opcode_jump(void)
 	if (BRANCH_CONDITION(IMM_2))
 	{
 		/* The target register is latched a pipeline stage before a
-		 * D_FLAGS store in the slot ahead of us can retire, so when one
-		 * is still outstanding read it from the bank that was live when
-		 * that store issued -- not from the bank it selected.  See the
-		 * D_FLAGS case in DSPWriteLong. */
-		uint32_t delayed_pc = dspFlagsRetireDelay
-		                      ? dspPreStoreBank[dsp_opcode_first_parameter]
-		                      : RM;
+		 * D_FLAGS store in the slot ahead of us can retire, so RM still
+		 * reads the bank that was live when that store issued -- the
+		 * switch is deferred until it retires.  See the D_FLAGS case in
+		 * DSPWriteLong. */
+		uint32_t delayed_pc = RM;
 		uint16_t ds_opcode;
 		uint32_t ds_index;
+		/* The delay slot is the second instruction behind such a store,
+		 * past the retire window: commit the switch before it runs. */
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
 		/* Inline delay-slot: fetch-decode-execute one instruction at current
 		 * PC before applying the branch target.  This replaces the old
 		 * recursive DSPExec(1) call, avoiding full function-call overhead,
 		 * redundant IRQ checks, and pipeline-state save/restore. */
-		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000)
+		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000 - 1)
 		{
 			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
 			ds_opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
@@ -2294,10 +2983,14 @@ INLINE static void dsp_opcode_jump(void)
 		dsp_executeOpcode(ds_index);
 		dsp_pc = delayed_pc;
 		/* Refilling the pipeline from the branch target costs enough
-		 * cycles that an outstanding D_FLAGS store -- including one the
-		 * delay slot just issued -- reaches Write-back first, so the
-		 * target instruction sees the new bank.  See DSPWriteLong. */
-		dspFlagsRetireDelay = 0;
+		 * cycles that a D_FLAGS store the delay slot just issued reaches
+		 * Write-back first, so the target instruction sees the new bank.
+		 * See DSPWriteLong. */
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
 	}
 }
 
@@ -2313,10 +3006,17 @@ INLINE static void dsp_opcode_jr(void)
 		int32_t delayed_pc = dsp_pc + (offset * 2);
 		uint16_t ds_opcode;
 		uint32_t ds_index;
+		dsp_jr_taken++;			/* idle-skip exit-branch check (#952) */
+		/* Same retire-window commits as dsp_opcode_jump. */
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
 		/* Inline delay-slot: fetch-decode-execute one instruction at current
 		 * PC before applying the branch target.  Same rationale as in
 		 * dsp_opcode_jump above. */
-		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000)
+		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000 - 1)
 		{
 			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
 			ds_opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
@@ -2331,7 +3031,11 @@ INLINE static void dsp_opcode_jr(void)
 		dsp_executeOpcode(ds_index);
 		dsp_pc = delayed_pc;
 		/* Same branch-target pipeline refill as dsp_opcode_jump. */
-		dspFlagsRetireDelay = 0;
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
 	}
 }
 
@@ -2463,6 +3167,7 @@ INLINE static void dsp_opcode_store_r15_indexed(void)
 
 INLINE static void dsp_opcode_load_r14_ri(void)
 {
+	DSPLoadNoteExternal(dsp_reg[14] + RM);
 #ifdef DSP_CORRECT_ALIGNMENT
 	RN = DSPReadLong((dsp_reg[14] + RM) & 0xFFFFFFFC, DSP);
 #else
@@ -2473,6 +3178,7 @@ INLINE static void dsp_opcode_load_r14_ri(void)
 
 INLINE static void dsp_opcode_load_r15_ri(void)
 {
+	DSPLoadNoteExternal(dsp_reg[15] + RM);
 #ifdef DSP_CORRECT_ALIGNMENT
 	RN = DSPReadLong((dsp_reg[15] + RM) & 0xFFFFFFFC, DSP);
 #else
@@ -2553,7 +3259,10 @@ INLINE static void dsp_opcode_loadb(void)
 		RN = DSPReadLong(RM & 0xFFFFFFFC, DSP);
 	}
 	else
+	{
+		DSPLoadNoteExternal(RM);
 		RN = JaguarReadByte(RM, DSP);
+	}
 }
 
 
@@ -2567,16 +3276,23 @@ INLINE static void dsp_opcode_loadw(void)
 	}
 #ifdef DSP_CORRECT_ALIGNMENT
 	else
+	{
+		DSPLoadNoteExternal(RM);
 		RN = JaguarReadWord(RM & 0xFFFFFFFE, DSP);
+	}
 #else
 	else
+	{
+		DSPLoadNoteExternal(RM);
 		RN = JaguarReadWord(RM, DSP);
+	}
 #endif
 }
 
 
 INLINE static void dsp_opcode_load(void)
 {
+	DSPLoadNoteExternal(RM);
 #ifdef DSP_CORRECT_ALIGNMENT
 	RN = DSPReadLong(RM & 0xFFFFFFFC, DSP);
 #else
@@ -2587,6 +3303,7 @@ INLINE static void dsp_opcode_load(void)
 
 INLINE static void dsp_opcode_load_r14_indexed(void)
 {
+	DSPLoadNoteExternal(dsp_reg[14] + (dsp_convert_zero[IMM_1] << 2));
 #ifdef DSP_CORRECT_ALIGNMENT
 	RN = DSPReadLong((dsp_reg[14] & 0xFFFFFFFC) + (dsp_convert_zero[IMM_1] << 2), DSP);
 #else
@@ -2597,6 +3314,7 @@ INLINE static void dsp_opcode_load_r14_indexed(void)
 
 INLINE static void dsp_opcode_load_r15_indexed(void)
 {
+	DSPLoadNoteExternal(dsp_reg[15] + (dsp_convert_zero[IMM_1] << 2));
 #ifdef DSP_CORRECT_ALIGNMENT
 	RN = DSPReadLong((dsp_reg[15] & 0xFFFFFFFC) + (dsp_convert_zero[IMM_1] << 2), DSP);
 #else
@@ -2706,23 +3424,25 @@ INLINE static void dsp_opcode_mtoi(void)
 }
 
 
+/* NORMI: the right shift that normalises an unsigned integer "as an IEEE
+ * 32-bit floating point value" (JTRM v8 p.52, DSP p.108), i.e. that puts the
+ * top set bit at bit 23, the hidden-bit position: (index of the top set
+ * bit) - 23.  NORMI 1 = -23, NORMI $800000 = 0, NORMI $80000000 = 8, and a
+ * zero source gives -32.  JERRY's netlist (DSP_A-5Q.NET, "normalisation
+ * integer generator") is line-for-line the same logic as TOM's ARITH.NET.
+ *
+ * The old code normalised to bit 22 and returned one too many everywhere
+ * (0 for a zero source) -- the same off-by-one fixed in the GPU for #611. */
 INLINE static void dsp_opcode_normi(void)
 {
 	uint32_t _Rm = RM;
-	uint32_t res = 0;
+	uint32_t res = (uint32_t)-32;
 
 	if (_Rm)
 	{
-		while ((_Rm & 0xffc00000) == 0)
-		{
-			_Rm <<= 1;
-			res--;
-		}
-		while ((_Rm & 0xff800000) != 0)
-		{
-			_Rm >>= 1;
+		res = (uint32_t)-23;
+		while ((_Rm >>= 1) != 0)
 			res++;
-		}
 	}
 	RN = res;
 	SET_ZN(RN);
@@ -2734,7 +3454,7 @@ INLINE static void dsp_opcode_mmult(void)
    uint32_t res;
    unsigned i;
    int count	= dsp_matrix_control&0x0f;
-   uint32_t addr = dsp_pointer_to_matrix; // in the dsp ram
+   uint32_t addr = 0xF1B000 | (dsp_pointer_to_matrix & 0xFFC); // in the dsp ram
    int64_t accum = 0;
 
    /* Per JTRM ("Systolic Matrix Multiplies"), the packed vector operand
@@ -2759,7 +3479,7 @@ INLINE static void dsp_opcode_mmult(void)
             a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
          b=((int16_t)DSPReadWord(addr + 2, DSP));
          accum += a*b;
-         addr += 4;
+         addr = 0xF1B000 | ((addr + 4) & 0xFFC);
       }
    }
    else
@@ -2775,9 +3495,12 @@ INLINE static void dsp_opcode_mmult(void)
             a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
          b=((int16_t)DSPReadWord(addr + 2, DSP));
          accum += a*b;
-         addr += 4 * count;
+         addr = 0xF1B000 | ((addr + 4 * count) & 0xFFC);
       }
    }
+   /* SYSTOLIC.NET MACOUNT is the live ten-bit address counter,
+    * not a temporary copy: later MMULTs continue where it stopped. */
+   dsp_pointer_to_matrix = addr;
    RN = res = (int32_t)accum;
    // carry flag to do
    //NOTE: The flags are set based upon the last add/multiply done...
@@ -2810,38 +3533,10 @@ INLINE static void dsp_opcode_abs(void)
 
 INLINE static void dsp_opcode_div(void)
 {
-	unsigned i;
-	uint32_t q;
-	uint32_t r;
-
-	/* Guard against divide-by-zero: JTRM says result is undefined but no
-	 * trap occurs.  Match the pipelined version's behavior. */
-	if (RM == 0)
-	{
-		RN = 0xFFFFFFFF;
-		dsp_remain = 0;
-		return;
-	}
-
-	/* Real algorithm, courtesy of SCPCD: NYAN! */
-	q = RN;
-	r = 0;
-
-	/* If 16.16 division, stuff top 16 bits of RN into remainder and put the
-	 * bottom 16 of RN in top 16 of quotient */
-	if (dsp_div_control & 0x01)
-		q <<= 16, r = RN >> 16;
-
-	for(i=0; i<32; i++)
-	{
-		uint32_t sign = r & 0x80000000;
-		r = (r << 1) | ((q >> 31) & 0x01);
-		r += (sign ? RM : -RM);
-		q = (q << 1) | (((~r) >> 31) & 0x01);
-	}
-
-	RN = q;
-	dsp_remain = r;
+	/* 33-bit non-restoring divide, netlist-exact (risc_div.h): correct
+	 * for divisors above $80000000; a zero divisor gives $FFFFFFFF with
+	 * the dividend in D_REMAIN, as the hardware does. */
+	RN = risc_divide(RN, RM, dsp_div_control & 0x01, &dsp_remain);
 }
 
 
@@ -3255,30 +3950,7 @@ INLINE static void DSP_cmpq(void)
 
 INLINE static void DSP_div(void)
 {
-	uint32_t _Rm = PRM, _Rn = PRN;
-
-	if (_Rm)
-	{
-		if (dsp_div_control & 1)
-		{
-			dsp_remain = (((uint64_t)_Rn) << 16) % _Rm;
-			if (dsp_remain & 0x80000000)
-				dsp_remain -= _Rm;
-			PRES = (((uint64_t)_Rn) << 16) / _Rm;
-		}
-		else
-		{
-			dsp_remain = _Rn % _Rm;
-			if (dsp_remain & 0x80000000)
-				dsp_remain -= _Rm;
-			PRES = PRN / _Rm;
-		}
-	}
-	else
-	{
-		PRES = 0xFFFFFFFF;
-		dsp_remain = 0;
-	}
+	PRES = risc_divide(PRN, PRM, dsp_div_control & 0x01, &dsp_remain);
 }
 
 INLINE static void DSP_imacn(void)
@@ -3554,7 +4226,7 @@ INLINE static void DSP_mmult(void)
 	uint32_t res;
    unsigned i;
 	int count	= dsp_matrix_control&0x0f;
-	uint32_t addr = dsp_pointer_to_matrix; // in the dsp ram
+	uint32_t addr = 0xF1B000 | (dsp_pointer_to_matrix & 0xFFC); // in the dsp ram
 	int64_t accum = 0;
 
 	/* Vector operand comes from the SECONDARY bank (bank 1) per JTRM —
@@ -3572,7 +4244,7 @@ INLINE static void DSP_mmult(void)
 				a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
 			b=((int16_t)DSPReadWord(addr + 2, DSP));
 			accum += a*b;
-			addr += 4;
+			addr = 0xF1B000 | ((addr + 4) & 0xFFC);
 		}
 	}
 	else
@@ -3588,10 +4260,13 @@ INLINE static void DSP_mmult(void)
 				a=(int16_t)(dsp_reg_bank_1[dsp_opcode_first_parameter + (i>>1)]&0xffff);
 			b=((int16_t)DSPReadWord(addr + 2, DSP));
 			accum += a*b;
-			addr += 4 * count;
+			addr = 0xF1B000 | ((addr + 4 * count) & 0xFFC);
 		}
 	}
 
+   /* SYSTOLIC.NET MACOUNT is the live ten-bit address counter,
+    * not a temporary copy: later MMULTs continue where it stopped. */
+   dsp_pointer_to_matrix = addr;
 	PRES = res = (int32_t)accum;
 	// carry flag to do
 //NOTE: The flags are set based upon the last add/multiply done...
@@ -4001,7 +4676,15 @@ size_t DSPStateSave(uint8_t *buf)
    STATE_SAVE_BUF(buf, dsp_reg_bank_0, sizeof(dsp_reg_bank_0));
    STATE_SAVE_BUF(buf, dsp_reg_bank_1, sizeof(dsp_reg_bank_1));
 
-   active_bank = (dsp_reg == dsp_reg_bank_0) ? 0 : 1;
+   /* Bit 0: the live bank.  Bits 1-2: an un-retired D_FLAGS store's
+    * remaining delay (DSP_FLAGS_RETIRE_DELAY).  While one is outstanding
+    * the live bank is the PRE-store bank and the switch is still owed, so
+    * a state captured between the store and the instruction behind it
+    * must carry both or that instruction runs in the wrong bank after a
+    * load (run-ahead / netplay, #400 class).  States written before #853
+    * hold 0 or 1 here, i.e. no window -- no layout change. */
+   active_bank = (uint8_t)(((dsp_reg == dsp_reg_bank_0) ? 0 : 1)
+                           | ((dspFlagsRetireDelay & 3) << 1));
    STATE_SAVE_VAR(buf, active_bank);
 
    STATE_SAVE_VAR(buf, dsp_opcode_first_parameter);
@@ -4047,7 +4730,7 @@ size_t DSPStateLoad(const uint8_t *buf)
    STATE_LOAD_BUF(buf, dsp_reg_bank_1, sizeof(dsp_reg_bank_1));
 
    STATE_LOAD_VAR(buf, active_bank);
-   if (active_bank == 0)
+   if ((active_bank & 1) == 0)
    {
       dsp_reg = dsp_reg_bank_0;
       dsp_alternate_reg = dsp_reg_bank_1;
@@ -4057,12 +4740,10 @@ size_t DSPStateLoad(const uint8_t *buf)
       dsp_reg = dsp_reg_bank_1;
       dsp_alternate_reg = dsp_reg_bank_0;
    }
-   /* The state format carries no slot for an un-retired D_FLAGS store
-    * (see DSP_FLAGS_RETIRE_DELAY); retire it on load.  The window is two
-    * instruction slots wide, and the register banks themselves are saved
-    * in full either way. */
-   dspFlagsRetireDelay = 0;
-   dspPreStoreBank = dsp_reg;
+   /* An un-retired D_FLAGS store rides in bits 1-2 (see DSPStateSave). */
+   dspFlagsRetireDelay = (active_bank >> 1) & 3;
+   if (dspFlagsRetireDelay > DSP_FLAGS_RETIRE_DELAY)
+      dspFlagsRetireDelay = DSP_FLAGS_RETIRE_DELAY;
 
    STATE_LOAD_VAR(buf, dsp_opcode_first_parameter);
    STATE_LOAD_VAR(buf, dsp_opcode_second_parameter);
@@ -4082,3 +4763,323 @@ size_t DSPStateLoad(const uint8_t *buf)
    return (size_t)(buf - start);
 }
 
+
+/* ==================================================================
+ * Timed DSP execution (issue #313 / #892)
+ * ==================================================================
+ *
+ * Everything the DSP timing models need per instruction lives below,
+ * in a loop of its own.  DSPExec() picks this path ONCE per call when
+ * virtualjaguar_gpu_pipeline_timing or virtualjaguar_dram_timing is on;
+ * with both off it runs its own loop and the opcode handlers exactly
+ * as on develop -- no per-instruction or per-load/store test of either
+ * option is left on that path (the "model off unchanged" gate).
+ *
+ * DSPExecTimed() is DSPExec()'s loop minus the #569 idle-loop probe
+ * (which both options already disable) plus the model hooks:
+ *   - DSPPipeCheckUse() before dispatch (pipeline model only);
+ *   - dsp_executeOpcodeT(): the memory hook for load/store opcodes
+ *     (DSPMemPre) and the timed jump/jr variants, which charge their
+ *     inlined delay slot and refill;
+ *   - DSPTimedCharge() for the slice deduction.
+ * Results are identical to the untimed path; only time is charged. */
+
+/* Load/store memory hook, evaluated BEFORE the opcode runs so the
+ * address registers still hold their pre-instruction values.  Address
+ * expressions mirror the opcode bodies (alignment masking does not
+ * matter for the local/external decision or the bus cost). */
+static void DSPMemPre(uint32_t index)
+{
+	switch (index)
+	{
+	case 39: DSPMemTimed(RM, 1, 0); break;                                         /* loadb */
+	case 40: DSPMemTimed(RM, 1, 0); break;                                         /* loadw */
+	case 41: DSPMemTimed(RM, 1, 1); break;                                         /* load */
+	case 43: DSPMemTimed(dsp_reg[14] + (dsp_convert_zero[IMM_1] << 2), 1, 1); break; /* load (r14+n) */
+	case 44: DSPMemTimed(dsp_reg[15] + (dsp_convert_zero[IMM_1] << 2), 1, 1); break; /* load (r15+n) */
+	case 45: DSPMemTimed(RM, 0, 0); break;                                         /* storeb */
+	case 46: DSPMemTimed(RM, 0, 0); break;                                         /* storew */
+	case 47: DSPMemTimed(RM, 0, 1); break;                                         /* store */
+	case 49: DSPMemTimed(dsp_reg[14] + (dsp_convert_zero[IMM_1] << 2), 0, 1); break; /* store (r14+n) */
+	case 50: DSPMemTimed(dsp_reg[15] + (dsp_convert_zero[IMM_1] << 2), 0, 1); break; /* store (r15+n) */
+	case 58: DSPMemTimed(dsp_reg[14] + RM, 1, 1); break;                           /* load (r14+Rn) */
+	case 59: DSPMemTimed(dsp_reg[15] + RM, 1, 1); break;                           /* load (r15+Rn) */
+	case 60: DSPMemTimed(dsp_reg[14] + RM, 0, 1); break;                           /* store (r14+Rn) */
+	case 61: DSPMemTimed(dsp_reg[15] + RM, 0, 1); break;                           /* store (r15+Rn) */
+	default: break;
+	}
+}
+
+static void dsp_opcode_jump_t(void);
+static void dsp_opcode_jr_t(void);
+
+/* Timed-path dispatch: the untimed handlers, plus the memory hook and
+ * the timed jump variants. */
+static void dsp_executeOpcodeT(uint32_t index)
+{
+	if (index == 52)
+	{
+		dsp_opcode_jump_t();
+		return;
+	}
+	if (index == 53)
+	{
+		dsp_opcode_jr_t();
+		return;
+	}
+	DSPMemPre(index);
+	dsp_executeOpcode(index);
+}
+
+/* dsp_opcode_jump() plus the model's delay-slot accounting: the inlined
+ * delay slot is never charged by the exec loop, and a taken JUMP adds
+ * ~2 dead refill ticks (R12).  Pipeline model only, as before. */
+static void dsp_opcode_jump_t(void)
+{
+	/* KLUDGE: Used by BRANCH_CONDITION */
+	uint32_t jaguar_flags = (dsp_flag_n << 2) | (dsp_flag_c << 1) | dsp_flag_z;
+
+	if (BRANCH_CONDITION(IMM_2))
+	{
+		uint32_t delayed_pc = RM;
+		uint16_t ds_opcode;
+		uint32_t ds_index;
+		int dsTimed = (dsp_mem_timed == 2);
+
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
+		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000 - 1)
+		{
+			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
+			ds_opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
+		}
+		else
+			ds_opcode = DSPReadWord(dsp_pc, DSP);
+		ds_index = ds_opcode >> 10;
+		dsp_opcode_first_parameter  = (ds_opcode >> 5) & 0x1F;
+		dsp_opcode_second_parameter = ds_opcode & 0x1F;
+		dsp_pc += 2;
+		dsp_exec_opcode_count++;
+		if (dsTimed)
+			DSPPipeCheckUse(ds_index);
+		dsp_executeOpcodeT(ds_index);
+		if (dsTimed)
+		{
+			dsp_pipe_core_stall += 1u + 2u;
+			dsp_pipe_stall_total += 1u + 2u;
+		}
+		dsp_pc = delayed_pc;
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
+	}
+}
+
+/* dsp_opcode_jr() plus the delay-slot charge and the taken-JR refill
+ * (~3 dead ticks, R13). */
+static void dsp_opcode_jr_t(void)
+{
+	/* KLUDGE: Used by BRANCH_CONDITION */
+	uint32_t jaguar_flags = (dsp_flag_n << 2) | (dsp_flag_c << 1) | dsp_flag_z;
+
+	if (BRANCH_CONDITION(IMM_2))
+	{
+		int32_t offset = ((IMM_1 & 0x10) ? 0xFFFFFFF0 | IMM_1 : IMM_1);		/* Sign extend IMM_1 */
+		int32_t delayed_pc = dsp_pc + (offset * 2);
+		uint16_t ds_opcode;
+		uint32_t ds_index;
+		int dsTimed = (dsp_mem_timed == 2);
+
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
+		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000 - 1)
+		{
+			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
+			ds_opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
+		}
+		else
+			ds_opcode = DSPReadWord(dsp_pc, DSP);
+		ds_index = ds_opcode >> 10;
+		dsp_opcode_first_parameter  = (ds_opcode >> 5) & 0x1F;
+		dsp_opcode_second_parameter = ds_opcode & 0x1F;
+		dsp_pc += 2;
+		dsp_exec_opcode_count++;
+		if (dsTimed)
+			DSPPipeCheckUse(ds_index);
+		dsp_executeOpcodeT(ds_index);
+		if (dsTimed)
+		{
+			dsp_pipe_core_stall += 1u + 3u;
+			dsp_pipe_stall_total += 1u + 3u;
+		}
+		dsp_pc = delayed_pc;
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay = 0;
+			DSPUpdateRegisterBanks();
+		}
+	}
+}
+
+/* DSPExec()'s loop for timed slices -- see the block comment above.
+ * Kept statement-for-statement in step with DSPExec() apart from the
+ * marked model hooks and the absent idle-loop probe. */
+/* Out of line on purpose: inlined, it would merge both loops into
+ * DSPExec() and change the untimed path's code. */
+static DSP_NOINLINE void DSPExecTimed(int32_t cycles)
+{
+	int gdbArmedSlice;
+	int pipeTiming;
+	uint32_t riscScale;
+	uint32_t *ldxArmed = NULL;
+	uint32_t ldxVal = 0, ldxPc = 0;
+	uint32_t *divArmed = NULL;
+	uint32_t divOld = 0, divPc = 0;
+
+#ifdef DSP_SINGLE_STEPPING
+	if (dsp_control & 0x18)
+	{
+		cycles = 1;
+		dsp_control &= ~0x10;
+	}
+#endif
+	/* No return between here and VJP_LEAVE (perf_iface.h). */
+	VJP_ENTER(VJP_DSP);
+
+	dsp_releaseTimeSlice_flag = 0;
+	gdbArmedSlice = gdbArmedDSP;
+	dsp_in_exec++;
+	/* Model hook: latch the timing mode for this slice. */
+	dsp_mem_timed = vjs.gpuPipelineTiming ? 2 : 1;
+	pipeTiming = (dsp_mem_timed == 2);
+	riscScale  = riscClockScalePct;
+
+	/* The #569 idle-loop probe is never active here: its gate already
+	 * excludes both timing options.  Its per-call statics are reset as
+	 * DSPExec does, so nothing stale survives into a later untimed
+	 * slice. */
+	idleProbeStage = 0;
+	idleMemoCount  = 0;
+	idleMemoNext   = 0;
+	dsp_ldx_slot   = NULL;
+
+	while ((cycles > 0 || ldxArmed || divArmed) && DSP_RUNNING)
+	{
+		uint16_t opcode;
+		uint32_t index;
+		uint32_t pcThis;
+#ifdef VJ_TRACE
+		VJT_PCHIST_DSP(dsp_pc);
+#endif
+
+		if (IMASKCleared && dspFlagsRetireDelay == 0)
+		{
+			DSPHandleIRQsNP();
+			IMASKCleared = false;
+		}
+
+		/* PC escape bail-out -- see DSPExec. */
+		if (!((dsp_pc <= 0x00E3FFFF) ||
+		      (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000)))
+		{
+			cycles = 0;
+			break;
+		}
+
+		pcThis = dsp_pc;
+
+#if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_DSP_HOOK)
+		if (gdbArmedSlice && GDBCheckPC(GDB_TGT_DSP, pcThis))
+		{
+			GDBHalt(GDB_TGT_DSP, GDB_STOP_BREAKPOINT, pcThis);
+			gdbArmedSlice = gdbArmedDSP;
+		}
+#endif
+
+		if (dsp_pc >= DSP_WORK_RAM_BASE && dsp_pc < DSP_WORK_RAM_BASE + 0x2000 - 1)
+		{
+			uint32_t off = dsp_pc - DSP_WORK_RAM_BASE;
+			opcode = ((uint16_t)dsp_ram_8[off] << 8) | (uint16_t)dsp_ram_8[off + 1];
+		}
+		else
+			opcode = DSPReadWord(dsp_pc, DSP);
+		index = opcode >> 10;
+		dsp_opcode_first_parameter = (opcode >> 5) & 0x1F;
+		dsp_opcode_second_parameter = opcode & 0x1F;
+		dsp_pc += 2;
+		dsp_exec_opcode_count++;
+		/* Model hook: score-board / interlock waits BEFORE the opcode
+		 * runs (only time is charged, results are unchanged). */
+		if (pipeTiming)
+		{
+			dsp_bus_stall = 0;
+			dsp_pipe_core_stall = 0;
+			DSPPipeCheckUse(index);
+		}
+		if (divArmed && pcThis == divPc
+		      && &dsp_reg[dsp_opcode_second_parameter] == divArmed)
+		{
+			/* Issue #811 -- see DSPExec. */
+			uint32_t quot = *divArmed;
+
+			*divArmed = divOld;
+			dsp_executeOpcodeT(index);
+			*divArmed = quot;
+			dsp_div_store_fixups++;
+			divArmed = NULL;
+		}
+		else if (index == 21)
+		{
+			uint32_t *dst = &dsp_reg[dsp_opcode_second_parameter];
+			uint32_t old = *dst;
+
+			dsp_executeOpcodeT(index);
+			divArmed = DSPDivStorePeek(dst, &divPc);
+			divOld = old;
+		}
+		else
+		{
+			dsp_executeOpcodeT(index);
+			divArmed = NULL;
+		}
+		/* Model hook: timed slice deduction. */
+		cycles -= DSPTimedCharge(index, riscScale);
+
+		/* Issue #811 late load write-back -- see DSPExec. */
+		if (ldxArmed)
+		{
+			if (pcThis == ldxPc
+			      && &dsp_reg[dsp_opcode_second_parameter] == ldxArmed)
+			{
+				*ldxArmed = ldxVal;
+				dsp_load_wb_fixups++;
+			}
+			ldxArmed = NULL;
+		}
+		if (dsp_ldx_slot)
+		{
+			ldxArmed = DSPLoadOverwritePeek(&ldxVal, &ldxPc);
+			dsp_ldx_slot = NULL;
+		}
+
+		/* D_FLAGS retire -- see DSPExec. */
+		if (dspFlagsRetireDelay)
+		{
+			dspFlagsRetireDelay--;
+			if (dspFlagsRetireDelay == 0)
+				DSPUpdateRegisterBanks();
+		}
+	}
+
+	dsp_in_exec--;
+
+	VJP_LEAVE(VJP_DSP);
+}

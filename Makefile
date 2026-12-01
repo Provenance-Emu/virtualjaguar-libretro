@@ -183,7 +183,7 @@ TARGET_NAME := virtualjaguar
 # Single source-of-truth for the human-readable version string.
 # Bumped by .github/workflows/version-bump.yml (greps this line).
 # Composed into CORE_VERSION in src/core/version.h, generated below.
-CORE_BASE_VERSION := v3.6.1
+CORE_BASE_VERSION := v3.13.1
 
 ifeq ($(DEBUG),1)
    CFLAGS += -DBUILD_TIMESTAMP="\"debug $(shell date -u +%Y-%m-%dT%H:%M:%SZ)\""
@@ -1336,7 +1336,7 @@ $(CORE_DIR)/libretro.o: $(VERSION_H)
 clean:
 	rm -f $(TARGET) $(OBJECTS) $(BUILD_CONFIG_STAMP) $(LEGACY_LINK_MODE_STAMP) \
 		test/test_cheat test/test_event_queue test/test_blitter_simd \
-		test/test_dsp_mac40 test/test_m68k_ops test/test_m68k_irq_ssp test/test_gpu_ops \
+		test/test_dsp_mac40 test/test_m68k_ops test/test_m68k_irq_ssp test/test_m68k_prefetch test/test_gpu_ops test/test_gpu_interleave test/test_mmult test/test_tom_readback \
 		test/test_dsp_ops test/test_dsp_unit test/test_hle_bios \
 		test/test_subsystem_init test/test_subsystem_timeline \
 		test/test_irq_cascade test/test_boot_patterns test/test_fountain_crash test/test_audio_pipeline \
@@ -1345,20 +1345,20 @@ clean:
 		test/test_eeprom_read_race \
 		test/test_tom_visible_window test/test_framebuffer_integrity \
 		test/test_butch_cd test/test_bios_config test/test_boot_config \
-		test/test_cart_format test/test_cart_needs_bios \
+		test/test_cart_format test/test_cart_needs_bios test/test_crash_detect_cd_wedge test/test_crash_detect_inframe \
 		test/test_cd_boot test/test_cd_hle_boot test/test_cd_bios_boot test/test_cd_toc_contract test/test_cd_fifo_stream test/test_cd_ssi_stream test/test_cd_second_transfer test/test_cd_hle_idempotent test/test_cd_lost_wakeup test/test_cd_pregap test/test_cd_chd test/test_chd_unit test/test_cd_synth_read test/test_cd_synth_butch test/test_cd_synth_cdda test/test_cd_synth_subq \
 		test/test_audio_dac test/test_blitter \
-		test/test_state_compat test/test_frontend_pacing test/test_jgd \
+		test/test_state_compat test/test_frontend_pacing test/test_frontend_ext test/test_debug_iface test/test_jgd test/test_jaggd_fs \
 		test/dump_pc test/heap_search \
 		tools/jagcd/jagcd-chd-check \
 		test/tools/test_memory_map test/tools/test_option_visibility test/test_memtrack test/test_nvmbios test/tools/test_dsp_audio_diag \
-		test/tools/test_frame_timing test/tools/test_runahead_determinism test/tools/test_pertitle_db \
-		test/tools/test_disk_control \
+		test/tools/test_frame_timing test/tools/test_runahead_determinism test/tools/test_pertitle_db test/tools/test_option_explain \
+		test/tools/test_disk_control test/tools/cd_wedge_probe \
 		test/test_biosdb test/test_cart_bios_loader \
-		test/test_titledb test/test_titlehook test/tools/test_hook_gate \
-		test/tools/test_wedge_spin test/tools/test_texdump test/tools/test_texreplace test/test_voicechat test/test_voice_netpacket test/tools/test_voicechat_inertness test/tools/voicechat_pair test/tools/i2s_lag_probe \
+		test/test_titledb test/test_titlehook test/tools/test_hook_gate test/tools/test_upload_illegal_park test/tools/test_flipout_851 test/tools/test_ffyl_856 test/tools/test_ruiner_866 test/tools/test_raw_binary_boot test/tools/test_blitter_hung test/tools/test_club_drive_611 test/tools/test_doom_pace_gate test/tools/test_cf_canary test/tools/bus_census_probe \
+		test/tools/test_wedge_spin test/tools/test_music_demo_dsp_bank test/tools/test_texdump test/tools/test_texreplace test/test_voicechat test/test_voice_netpacket test/tools/test_voicechat_inertness test/tools/voicechat_pair test/tools/i2s_lag_probe test/tools/kart_line_probe \
 		test/tools/dsp_idle_probe_falsify test/tools/dsp_idle_ab \
-		test/tools/gpu_idle_probe_falsify test/tools/gpu_idle_ab \
+		test/tools/gpu_idle_probe_falsify test/tools/gpu_idle_ab test/tools/idle_skip_scale_ab \
 		test/tools/joymatrix_identity test/tools/teamtap_ports \
 		test/tools/teamtap_rom_probe test/tools/mouse_decode_test \
 		test/tools/rotary_decode_test test/tools/analog_decode_test \
@@ -1414,25 +1414,25 @@ test: export VJ_EXPECT_BUILD := $(shell ./scripts/build-id.sh)
 test: EEPROM_GEN_TOOL := /tmp/vj_gen_eeprom_test_rom_$(shell echo $$PPID)
 test: EEPROM_FIXTURE := /tmp/vj_eeprom_lifecycle_$(shell echo $$PPID).j64
 test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlink test/test_jlink_tcp test/test_jlink_discover test/test_voicechat test/test_jlink_netpacket test/test_voicemodem_netpacket test/test_voice_netpacket test/test_uart_loopback test/test_jlink_negotiate test/test_blitter_simd test/test_dsp_mac40 test/test_titledb test/test_titlehook test/test_biosdb test/tools/test_gdbstub_proto \
-		$(TARGET) test/test_m68k_ops test/test_m68k_irq_ssp test/test_gpu_ops test/test_dsp_ops \
+		$(TARGET) test/test_m68k_ops test/test_m68k_irq_ssp test/test_m68k_prefetch test/test_gpu_ops test/test_gpu_interleave test/test_mmult test/test_tom_readback test/test_dsp_ops \
 		test/test_dsp_unit test/test_hle_bios test/test_subsystem_init \
 		test/test_subsystem_timeline test/test_irq_cascade test/test_boot_patterns \
 		test/test_fountain_crash \
 		test/test_audio_pipeline test/test_audio_clipping test/test_audio_presence test/test_audio_boundary test/test_audio_rate test/test_pit_clock_rate \
 		test/test_blitter_mmio test/test_blitter_cmd test/test_eeprom_lifecycle test/test_eeprom_read_race test/test_tom_visible_window \
 		test/test_framebuffer_integrity test/test_state_compat \
-		test/test_frontend_pacing test/test_jgd \
-		test/tools/test_runahead_determinism test/tools/test_wedge_spin test/tools/test_texdump test/tools/test_texreplace \
-		test/tools/dsp_idle_probe_falsify test/tools/gpu_idle_probe_falsify \
+		test/test_frontend_pacing test/test_frontend_ext test/test_debug_iface test/test_jgd test/test_jaggd_fs \
+		test/tools/test_runahead_determinism test/tools/test_wedge_spin test/tools/test_music_demo_dsp_bank test/tools/test_texdump test/tools/test_texreplace \
+		test/tools/dsp_idle_probe_falsify test/tools/gpu_idle_probe_falsify test/tools/idle_skip_scale_ab \
 		test/test_butch_cd test/test_bios_config test/test_boot_config \
-		test/test_cart_format test/test_cart_needs_bios test/test_cart_bios_loader \
+		test/test_cart_format test/test_cart_needs_bios test/test_cart_bios_loader test/test_crash_detect_cd_wedge test/test_crash_detect_inframe \
 		test/test_cd_boot test/test_cd_hle_boot test/test_cd_bios_boot test/test_cd_toc_contract test/test_cd_fifo_stream test/test_cd_ssi_stream test/test_cd_second_transfer test/test_cd_hle_idempotent test/test_cd_lost_wakeup test/test_cd_pregap test/test_cd_chd test/test_chd_unit test/test_cd_synth_read test/test_cd_synth_butch test/test_cd_synth_cdda test/test_cd_synth_subq \
 		test/test_audio_dac test/test_blitter \
 		test/tools/test_memory_map test/tools/test_op_gpu_object test/tools/test_option_visibility test/test_memtrack test/test_nvmbios test/test_uart_core test/test_netlink_host \
-		test/tools/netlink_pair test/tools/netlink_latency test/tools/netlink_delay_proxy test/tools/netlink_discover_probe test/tools/netlink_rebuild_witness test/tools/netlink_mismatch_witness test/tools/perf_iface_witness test/tools/voicemodem_pair test/tools/voicechat_pair test/tools/test_voicechat_inertness test/tools/netlink_game test/tools/test_pertitle_db test/tools/test_disk_control \
-		test/tools/test_hook_gate \
-		test/tools/i2s_lag_probe test/tools/joymatrix_identity \
-		test/tools/teamtap_ports \
+		test/tools/netlink_pair test/tools/netlink_latency test/tools/netlink_delay_proxy test/tools/netlink_discover_probe test/tools/netlink_rebuild_witness test/tools/netlink_mismatch_witness test/tools/perf_iface_witness test/tools/voicemodem_pair test/tools/voicechat_pair test/tools/test_voicechat_inertness test/tools/netlink_game test/tools/test_pertitle_db test/tools/test_option_explain test/tools/test_disk_control \
+		test/tools/test_hook_gate test/tools/test_upload_illegal_park test/tools/test_flipout_851 test/tools/test_ffyl_856 test/tools/test_ruiner_866 test/tools/test_raw_binary_boot test/tools/test_blitter_hung test/tools/test_club_drive_611 test/tools/test_doom_pace_gate test/tools/test_cf_canary \
+		test/tools/i2s_lag_probe test/tools/kart_line_probe test/tools/joymatrix_identity \
+		test/tools/teamtap_ports test/tools/test_cart_probe_video \
 		test/test_quadrature test/test_axistune test/tools/mouse_decode_test \
 		test/tools/rotary_decode_test test/tools/analog_decode_test \
 		test/tools/paddle_decode_test test/tools/procontroller_decode_test test/tools/sixd_decode_test \
@@ -1543,6 +1543,7 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# Also the gate on probe balance: a VJP_ENTER region that gains an
 	@# early return silently wedges its slot off for the rest of a session.
 	./test/tools/perf_iface_witness ./$(TARGET) || test $$? -eq 77
+	./test/tools/test_cart_probe_video
 	@# Ultra Vortek Voice Modem (#481) end to end, the only retail JVM
 	@# title: two core instances drive the real ROM through 911 -> the
 	@# ANSWER/DIAL choreography -> the in-game lockstep data phase, gating
@@ -1567,6 +1568,13 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# never be blamed on a title, and the row cache must ignore docs-only
 	@# changes. Synthetic logs only -- no ROMs, no core, runs in <1s.
 	bash test/tools/matrix_common_test.sh
+	@# Matrix-diff release gate (#749): stage ordering, crash-signature and
+	@# asymmetry detection, exit codes. Synthetic fixtures -- no corpus needed.
+	bash test/test_matrix_diff.sh
+	@# Site generator + check_site unit tests (stdlib Python): the cart
+	@# matrix labels are derived from row data (#976), the cheat-pack
+	@# checks from fixtures. No ROMs, no core, no network.
+	python3 -m unittest discover -s scripts -p 'test_*.py'
 	./test/test_blitter_mmio
 	./test/test_blitter_cmd ./$(TARGET)
 	./test/test_pit_clock_rate
@@ -1580,7 +1588,11 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	./test/tools/test_gdbstub_proto
 	./test/test_m68k_ops
 	./test/test_m68k_irq_ssp
+	./test/test_m68k_prefetch
 	./test/test_gpu_ops
+	./test/test_gpu_interleave
+	./test/test_mmult
+	./test/test_tom_readback
 	./test/test_dsp_ops
 	./test/test_dsp_unit
 	./test/test_hle_bios
@@ -1617,6 +1629,17 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 		./test/tools/test_wedge_spin ./$(TARGET) "$$rom"; \
 	else \
 		bash scripts/test-skip.sh record "Wedge spin-aliasing (Super Burnout)" "no ROM matching 'Super Burnout*' in the private corpus"; \
+	fi
+	@# #853: the instruction behind a DSP-issued D_FLAGS store must use the
+	@# pre-store register bank.  Music Demo's `store D_FLAGS; movei r31`
+	@# entry escaped the DSP at frame 5 (BIOS) / ran away (HLE) when the
+	@# bank switched inside the store.  Both boot modes.
+	@rom=$$(bash scripts/find-rom.sh 'Music Demo (2002) (ScatoLOGIC).jag' 'Music Demo*.jag' 'Music Demo*.j64'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_music_demo_dsp_bank ./$(TARGET) "$$rom" --frames 1200 && \
+		./test/tools/test_music_demo_dsp_bank ./$(TARGET) "$$rom" --frames 1200 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Music Demo DSP bank (#853)" "no ROM matching 'Music Demo*' in the private corpus"; \
 	fi
 	@# ROM lookup goes through scripts/find-rom.sh, which searches the whole
 	@# private corpus case-insensitively and prefers the canonical top-level
@@ -1668,6 +1691,16 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 		./test/tools/i2s_lag_probe ./$(TARGET) "$$rom" --frames 2400 --window 2400 --max-lag 64 --max-resyncs 0 --quiet --option virtualjaguar_pal=enabled; \
 	else \
 		bash scripts/test-skip.sh record "Atari Karts (i2s lag drift)" "no ROM matching 'Atari Karts*' in the private corpus"; \
+	fi
+	@# AI karts follow the racing line (#1085).  The GPU kart code seeds
+	@# each kart's steering from TOM HC's low bits; an HC that does not
+	@# advance with time gave every kart a fixed bias and drove them off
+	@# the track (mean kart-to-line distance 1550+ vs ~40 when correct).
+	@rom=$$(bash scripts/find-rom.sh 'Atari Karts (1995).jag' 'Atari Karts*.jag' 'Atari Karts*.j64'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/kart_line_probe ./$(TARGET) "$$rom" --frames 4200 --max-mean 400 --quiet; \
+	else \
+		bash scripts/test-skip.sh record "Atari Karts (AI racing line)" "no ROM matching 'Atari Karts*' in the private corpus"; \
 	fi
 	@# Formerly known-broken titles (DSP-synth saturation class): fixed by
 	@# the MMULT secondary-bank fix (JTRM: the vector operand is always
@@ -1724,6 +1757,19 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	else \
 		bash scripts/test-skip.sh record "Iron Soldier 1 (audio presence, risc=2x)" "no ROM matching 'Iron Soldier*' in the private corpus"; \
 	fi
+	@# Club Drive under the HLE boot (#744): the 68K rewrites D_PC while
+	@# the DSP runs; when that landed right after an I2S event the DSP
+	@# restarted with IMASK stuck and the game was silent forever.  The
+	@# fix defers DSP interrupt vectoring to the DSP's next instruction.
+	@# Measured on the fix: RMS ~2949, onset frame 6 (develop: RMS 0,
+	@# no onset).  Same envelope as Iron Soldier 1 above.
+	@rom=$$(bash scripts/find-rom.sh 'Club Drive (1994).jag' 'Club Drive*.jag' 'Club Drive*.j64'); \
+	if [ -n "$$rom" ]; then \
+		./test/test_audio_presence ./$(TARGET) "$$rom" --label "Club Drive (HLE)" --rms-floor 200 --rms-ceiling 25000 --quiet && \
+		./test/test_audio_clipping ./$(TARGET) "$$rom" --label "Club Drive (HLE)" --quiet; \
+	else \
+		bash scripts/test-skip.sh record "Club Drive (HLE audio presence)" "no ROM matching 'Club Drive*' in the private corpus"; \
+	fi
 	@# Save-state determinism: replay the same frames after
 	@# retro_unserialize and require identical video AND audio.  This is
 	@# what backs `savestate_features = 3` in dist/info/ and the zero
@@ -1746,6 +1792,24 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# would silently disable the feature) and the compound-period
 	@# store-hiding exploit must still be rejected.
 	./test/tools/gpu_idle_probe_falsify ./$(TARGET) test/roms/yarc.j64 --quiet
+	@# The fast-forward is exact under any RISC clock scale (it used to be
+	@# switched off at != 1x): same machine, same scale, skip on vs off must
+	@# produce byte-identical per-frame state digests (framebuffer, audio,
+	@# GPU + DSP registers / PC / opcode counts, periodic savestate), and the
+	@# on arm must really have fired on both processors (--require-fires) so
+	@# "identical" cannot be vacuous.  A skip that mis-scales its cost shows
+	@# up as a diverging loop counter.  yarc.j64 is in-tree: never skips.
+	@d=$$(mktemp -d) || exit 1; \
+	for sc in 0.5x 1.5x 2x; do \
+		echo "idle_skip_scale_ab: RISC clock scale $$sc"; \
+		./test/tools/idle_skip_scale_ab ./$(TARGET) test/roms/yarc.j64 --quiet \
+			--csv $$d/off.csv --option virtualjaguar_risc_clock_scale=$$sc \
+			--option virtualjaguar_risc_idle_skip=disabled || { rm -rf $$d; exit 1; }; \
+		./test/tools/idle_skip_scale_ab ./$(TARGET) test/roms/yarc.j64 --quiet \
+			--csv $$d/on.csv --require-fires --option virtualjaguar_risc_clock_scale=$$sc \
+			--option virtualjaguar_risc_idle_skip=enabled || { rm -rf $$d; exit 1; }; \
+		cmp $$d/off.csv $$d/on.csv || { echo "FAIL: skip on != skip off at $$sc"; rm -rf $$d; exit 1; }; \
+	done; rm -rf $$d
 	@# Texture dump mode (issue #369): identity-contract freeze vs the
 	@# committed golden list, determinism, fast/accurate engine
 	@# independence, machine inertness (fb hashes + savestate digests
@@ -1777,6 +1841,28 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	else \
 		bash scripts/test-skip.sh record "Doom (savestate determinism, enhancement path)" "no ROM matching 'Doom*' in the private corpus"; \
 	fi
+	@# Issue #787: the HLE CD BIOS streams CD_read data at drive rate from
+	@# state that used to live outside the blob, so every HLE disc diverged
+	@# under run-ahead while a read was in flight.  Warmup 400 lands
+	@# mid-stream on Hover Strike's intro (failed all four checks pre-fix).
+	@rom=$$(bash scripts/find-rom.sh 'Hover Strike - Unconquered Lands (USA).cue'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_runahead_determinism ./$(TARGET) "$$rom" --warmup 400 --frames 120 --quiet; \
+	else \
+		bash scripts/test-skip.sh record "Hover Strike CD (HLE savestate determinism, #787)" "no disc matching 'Hover Strike - Unconquered Lands (USA).cue' in the private corpus"; \
+	fi
+	@# Issue #804: the same disc on the REAL-BIOS path.  The boot-stub-injected
+	@# flag (jagcd_bios.c) and the BUTCH FIFO refill accumulator (cdrom.c) lived
+	@# outside the blob, so a rollback across the stub injection never injected
+	@# it and the replay diverged ~40 frames in (failed video_replay_identical
+	@# and state_reconverges pre-fix).  The explicit boot-mode option is what
+	@# selects the BIOS path -- `--bios` only toggles the cart boot ROM.
+	@rom=$$(bash scripts/find-rom.sh 'Hover Strike - Unconquered Lands (USA).cue'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_runahead_determinism ./$(TARGET) "$$rom" --option virtualjaguar_cd_boot_mode=bios --warmup 400 --frames 120 --quiet; \
+	else \
+		bash scripts/test-skip.sh record "Hover Strike CD (real-BIOS savestate determinism, #804)" "no disc matching 'Hover Strike - Unconquered Lands (USA).cue' in the private corpus"; \
+	fi
 	./test/test_butch_cd
 	./test/test_cd_hle_idempotent
 	./test/test_cd_pregap
@@ -1790,6 +1876,11 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 		echo "jagcd-chd-check: expected exit 1 on synth_jagcd_nosession.chd"; exit 1; \
 	 else rc=$$?; \
 	   if [ $$rc -ne 1 ]; then echo "jagcd-chd-check: unexpected $$rc"; exit $$rc; fi; \
+	 fi
+	@# exit 2 = virtual pregaps present (a warning, still a valid CHD).
+	@./tools/jagcd/jagcd-chd-check test/roms/synth_jagcd_vpregap.chd >/dev/null; \
+	 rc=$$?; if [ $$rc -ne 2 ]; then \
+	   echo "jagcd-chd-check: expected exit 2 on synth_jagcd_vpregap.chd, got $$rc"; exit 1; \
 	 fi
 	@# Optional: PATH/JAGCD_CHDMAN round-trip. Exit 77 = no CHSE-capable
 	@# chdman (CI, Homebrew 0.288). The committed synth_jagcd*.chd files
@@ -1820,6 +1911,132 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	./test/test_bios_config && ./test/test_boot_config
 	./test/test_cart_format ./$(TARGET)
 	./test/test_cart_needs_bios ./$(TARGET) --quiet
+	./test/test_crash_detect_cd_wedge ./$(TARGET)
+	./test/test_crash_detect_inframe ./$(TARGET)
+	@# Uploaded-executable ILLEGAL park (#800).  The synthetic raw binary
+	@# needs no ROM and always runs; DEMO1B is the measured reproducer
+	@# (it hung retro_run forever under the accurate blitter).  The tool
+	@# forces the accurate blitter and arms its own wall-clock alarm.
+	./test/tools/test_upload_illegal_park ./$(TARGET)
+	@# A blit hardware never finishes (#800/#794) hangs the emulated
+	@# blitter, never the host: synthetic never-ending blit under both
+	@# engines (returns, B_CMD busy, starts ignored, reset clears,
+	@# savestate restores).  Both measured reproducers are gone: Music
+	@# Demo (ScatoLOGIC) --bios (#794) sprayed the blitter only from a
+	@# $$1000-low load address (#818, now a raw-binary boot check below), and
+	@# Native Demo (bin) HLE reached its blit only through a GPU runaway
+	@# into data that the #611 NORMI fix reshuffled.  The synthetic test
+	@# covers both engines.
+	./test/tools/test_blitter_hung ./$(TARGET)
+	./test/tools/test_blitter_hung ./$(TARGET) --fast
+	@rom=$$(bash scripts/find-rom.sh 'DEMO1B (PD) [[]a1[]].jag' 'DEMO1B (PD).jag' 'DEMO1B*.jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_upload_illegal_park ./$(TARGET) --rom "$$rom" --frames 600; \
+	else \
+		bash scripts/test-skip.sh record "Upload ILLEGAL park (DEMO1B, accurate blitter)" "no ROM matching 'DEMO1B*' in the private corpus"; \
+	fi
+	@# Cart mirroring (#851): a 2 MiB cart repeats at $$A00000, and Flip Out
+	@# reads $$A02000 expecting its own bytes.  The ROM-free mirror cases live
+	@# in test_cart_format; this is the game that needed them, in HLE and BIOS.
+	@rom=$$(bash scripts/find-rom.sh 'Flip Out (1995).jag' 'Flip Out*.jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_flipout_851 ./$(TARGET) --rom "$$rom" --frames 1000 && \
+		./test/tools/test_flipout_851 ./$(TARGET) --rom "$$rom" --frames 1000 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Cart mirror (Flip Out, #851)" "no ROM matching 'Flip Out*' in the private corpus"; \
+	fi
+	@# BIOS-mode power-on RAM (#856): Fight For Your Life sizes a fill from
+	@# $$F9A90, which it never writes; a per-word PRNG value there wrecked the
+	@# GPU job.  Exact good-dump name only: the [a1] bad dump is an authentic
+	@# BIOS reject and would pass vacuously (the test also checks the CRC).
+	@rom=$$(bash scripts/find-rom.sh 'Fight For Your Life (1996).jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_ffyl_856 ./$(TARGET) --rom "$$rom" --frames 1400; \
+	else \
+		bash scripts/test-skip.sh record "BIOS power-on RAM (Fight For Your Life, #856)" "no 'Fight For Your Life (1996).jag' in the private corpus"; \
+	fi
+	@# GPU long-store alignment (#866): Ruiner Pinball patches movei immediates
+	@# through store (r15+rn) at word-aligned GPU RAM addresses; the GPU used to
+	@# escape into DSP RAM at frame ~56.  Exact good-dump name (CRC checked).
+	@rom=$$(bash scripts/find-rom.sh 'Ruiner Pinball (1995).jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_ruiner_866 ./$(TARGET) --rom "$$rom" --frames 600 && \
+		./test/tools/test_ruiner_866 ./$(TARGET) --rom "$$rom" --frames 600 --bios; \
+	else \
+		bash scripts/test-skip.sh record "GPU store alignment (Ruiner Pinball, #866)" "no 'Ruiner Pinball (1995).jag' in the private corpus"; \
+	fi
+	@# Raw-binary load address (#818): all three are linked at $$5000, which
+	@# the containment scorer used to resolve to $$4000 (black screen, 68K
+	@# parked on ILLEGAL; Music Demo --bios sprayed the blitter, #794).
+	@# The ROM-free cases live in test_cart_format.
+	@rom=$$(bash scripts/find-rom.sh 'Chroma-Luma Color Pick by Matthias Domin (bin)*' 'Chroma-Luma*(bin)*'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 && \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Raw binary at \$$5000 (Chroma-Luma (bin), #818)" "no ROM matching 'Chroma-Luma*(bin)*' in the private corpus"; \
+	fi
+	@rom=$$(bash scripts/find-rom.sh 'JagMania (Jul 8)*' 'JagMania*Jul 8*'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 && \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Raw binary at \$$5000 (JagMania (Jul 8), #818)" "no ROM matching 'JagMania (Jul 8)*' in the private corpus"; \
+	fi
+	@rom=$$(bash scripts/find-rom.sh 'Music Demo (2002) (ScatoLOGIC).jag' 'Music Demo*.jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 && \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Raw binary at \$$5000 (Music Demo, #794/#818)" "no ROM matching 'Music Demo*' in the private corpus"; \
+	fi
+	@rom=$$(bash scripts/find-rom.sh 'Native Demo (bin) (1997)*' 'Native Demo*(bin)*'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 && \
+		./test/tools/test_raw_binary_boot ./$(TARGET) --rom "$$rom" --expect-base 0x5000 --bios; \
+	else \
+		bash scripts/test-skip.sh record "Raw binary at \$$5000 (Native Demo (bin), #866)" "no ROM matching 'Native Demo (bin)*' in the private corpus"; \
+	fi
+	@# Club Drive GPU runaway (#611): NORMI was one too high, so the clip
+	@# corner table lookup rotated every inserted screen corner; steering
+	@# from the mid-race state ran the GPU into main RAM by frame 82.  The
+	@# user's RetroArch state is rzip-compressed, so extract it first.
+	@rom=$$(bash scripts/find-rom.sh 'Club Drive (1994).jag' 'Club Drive*.jag' 'Club Drive*.j64'); \
+	state="test/roms/private/states/Club Drive (1994).state3"; \
+	if [ -n "$$rom" ] && [ -f "$$state" ]; then \
+		raw=$$(mktemp /tmp/vj_club_drive_611.XXXXXX) && \
+		python3 scripts/rzip_extract.py "$$state" "$$raw" >/dev/null && \
+		./test/tools/test_club_drive_611 ./$(TARGET) "$$rom" --load-state "$$raw"; \
+		rc=$$?; rm -f "$$raw"; [ $$rc -eq 0 ]; \
+	else \
+		bash scripts/test-skip.sh record "Club Drive GPU stays local (#611)" "no 'Club Drive*' ROM or states/Club Drive (1994).state3 in the private corpus"; \
+	fi
+	@# Timing-campaign S0 gates (docs/timing-campaign-plan.md, #408/#401).
+	@# TRACKING gates: the expected values in test/tools/timing_gate_baseline.txt
+	@# are today's numbers, recorded beside the silicon target (Doom 4.0
+	@# fields/flip, #434).  A regression -- moving AWAY from the target, or a
+	@# liveness-floor breach -- fails; the tools exit 77 when the ROM/state is
+	@# absent, which is recorded as a SKIP (never a pass).
+	@rom=$$(bash scripts/find-rom.sh 'Doom - Evil Unleashed (1994).jag' 'Doom (World)*.j64' 'Doom.jag'); \
+	if [ -n "$$rom" ]; then \
+		./test/tools/test_doom_pace_gate ./$(TARGET) "$$rom"; \
+		rc=$$?; \
+		if [ $$rc -eq 77 ]; then \
+			bash scripts/test-skip.sh record "Doom pace gate (S0, #408)" "ROM not loadable"; \
+		elif [ $$rc -ne 0 ]; then exit $$rc; fi; \
+	else \
+		bash scripts/test-skip.sh record "Doom pace gate (S0, #408)" "no ROM matching 'Doom*' in the private corpus"; \
+	fi
+	@rom=$$(bash scripts/find-rom.sh 'Checkered Flag (1994).jag' 'Checkered Flag*.jag' 'Checkered Flag*.j64'); \
+	state="test/roms/private/states/Checkered Flag (1994).state.auto"; \
+	if [ -n "$$rom" ] && [ -f "$$state" ]; then \
+		raw=$$(mktemp /tmp/vj_cf_canary.XXXXXX) && \
+		python3 scripts/rzip_extract.py "$$state" "$$raw" >/dev/null && \
+		./test/tools/test_cf_canary ./$(TARGET) "$$rom" --load-state "$$raw"; \
+		rc=$$?; rm -f "$$raw"; [ $$rc -eq 0 ]; \
+	else \
+		bash scripts/test-skip.sh record "Checkered Flag overcharge canary (S0, #408)" "no 'Checkered Flag*' ROM or states/Checkered Flag (1994).state.auto in the private corpus"; \
+	fi
 	./test/test_audio_dac
 	./test/tools/test_memory_map ./$(TARGET)
 	@# $F14000/$F14002 identity guardrail for the input-devices track
@@ -1918,17 +2135,20 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# committed in-tree, so its absence means a broken checkout and must
 	@# fail the suite rather than read as a pass -- the same rationale the
 	@# test_state_compat and test_frontend_pacing lines below already state.
-	@# Only the disc half is genuinely optional, and it now records a ledger
-	@# skip so "ran without a disc" is distinguishable from "ran fully".
+	@# The disc half always runs against the in-tree synth_jagcd.chd (#850),
+	@# so CI covers the CD side; a private rip is an extra pass that records a
+	@# ledger skip when absent, so "ran without a disc" stays distinguishable.
 	@VJ_VIS_ROOT="test/roms/private/Jaguar CD/BinCue"; VJ_VIS_DISC=""; \
 		for VJ_VIS_PAT in "Baldies*" "Myst*" "Hover*" "*"; do \
 			[ -n "$$VJ_VIS_DISC" ] && break; \
 			VJ_VIS_DISC=$$(ls "$$VJ_VIS_ROOT"/$$VJ_VIS_PAT/*.cue 2>/dev/null | head -1); \
 		done; \
+		./test/tools/test_option_visibility ./$(TARGET) test/roms/jagniccc.j64 test/roms/synth_jagcd.chd --strict || exit 1; \
 		if [ -z "$$VJ_VIS_DISC" ]; then \
-			bash scripts/test-skip.sh record "Core option visibility (disc half)" "no .cue image under test/roms/private/Jaguar CD/BinCue"; \
-		fi; \
-		./test/tools/test_option_visibility ./$(TARGET) test/roms/jagniccc.j64 "$$VJ_VIS_DISC"
+			bash scripts/test-skip.sh record "Core option visibility (private-disc half)" "no .cue image under test/roms/private/Jaguar CD/BinCue"; \
+		else \
+			./test/tools/test_option_visibility ./$(TARGET) test/roms/jagniccc.j64 "$$VJ_VIS_DISC"; \
+		fi
 	./test/tools/test_op_gpu_object ./$(TARGET) test/roms/yarc.j64
 	@# Framebuffer integrity: alpha corruption + screen position shift detection.
 	@# Run both regions: max_height is region-independent, but the emitted
@@ -1953,6 +2173,10 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# synthetic (builds its own probe images), so it runs everywhere,
 	@# including checkouts without the private ROM tree.
 	./test/test_jgd ./$(TARGET)
+	@# GameDrive SD-card layer (#783): open dispositions, read-only card,
+	@# sandbox refusals, FILINFO layout, directories, savestate restore that
+	@# never truncates.  Host-only (no core), runs everywhere.
+	./test/test_jaggd_fs
 	@# Frontend pacing / fast-forward contract: the core must not throttle
 	@# itself, and samples-per-frame must match the advertised fps and
 	@# sample_rate, otherwise the frontend's audio driver becomes the pacing
@@ -1961,6 +2185,15 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# so a missing ROM means a broken checkout and should fail the suite
 	@# rather than silently read as a pass.
 	./test/test_frontend_pacing ./$(TARGET) test/roms/yarc.j64 --quiet
+	@# Private frontend event channel: a frontend that refuses HELLO (RetroArch)
+	@# is never sent an event; one that answers gets LINK_UP.  Plus the free-form
+	@# clock-scale percentage parser (list values unchanged).
+	./test/test_frontend_ext ./$(TARGET) test/roms/yarc.j64 --quiet
+	@# App debug interface (src/debug/vj_debug_iface.h): only a frontend that asks
+	@# gets it; peek == the core's RAM; the poke policy; halt/step/continue/detach
+	@# through a scripted host; OP snapshot; blit log; and a frame + RAM digest that
+	@# is identical with everything switched on.
+	./test/test_debug_iface ./$(TARGET) test/roms/yarc.j64 --quiet
 	@# Clock-scale (issue #314) audio-pacing contract at non-1x.  The one
 	@# invariant the scale options must never break is sample pacing:
 	@# I2S/DAC event scheduling stays on the unscaled sysclock, so the
@@ -2001,6 +2234,8 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# suppresses the DB defaults, an explicit user option beats the
 	@# profile, quality applies them, and the 'auto' runtime demotion
 	@# drops them mid-session on sustained synthetic underrun reports.
+	@# Cases 13/14 cover the compatibility row class (#748): never dropped
+	@# by the enhancement profile, never beats an explicit user choice.
 	@# Cases 7/8 extend this to the negative/known-bad entry class (#464):
 	@# refuse-the-default / honour-and-warn-the-user, via a
 	@# programmatically-installed row (TitleDBSetNegativeForTest) so the
@@ -2037,6 +2272,10 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 			./test/tools/test_pertitle_db ./$(TARGET) "$$avp" --case 11 --quiet \
 				--option virtualjaguar_enhancement_profile=quality || rc=1; \
 			./test/tools/test_pertitle_db ./$(TARGET) "$$avp" --case 12 --quiet || rc=1; \
+			./test/tools/test_pertitle_db ./$(TARGET) "$$avp" --case 13 --quiet \
+				--option virtualjaguar_enhancement_profile=performance || rc=1; \
+			./test/tools/test_pertitle_db ./$(TARGET) "$$avp" --case 14 --quiet \
+				--option virtualjaguar_internal_resolution=2x || rc=1; \
 			exit $$rc; \
 		else \
 			bash scripts/test-skip.sh record "Per-title defaults (AvP apply/disable/override)" \
@@ -2049,6 +2288,65 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# Non-DB ROM control: no CRC match -> no substitution, [titledb] miss log fires.
 	@# yarc.j64 is committed in-tree so this case never skips.
 	./test/tools/test_pertitle_db ./$(TARGET) test/roms/yarc.j64 --case 5 --quiet
+
+	@# Option explanations (#841): OSD notices (SET_MESSAGE_EXT) and the
+	@# amended option sublabels (SET_CORE_OPTIONS_V2 re-push), asserted
+	@# through the harness's env capture.  Cases 3-5 run on the in-tree
+	@# yarc.j64 (no DB row) and never skip; case 4 is the no-notice,
+	@# no-re-push control and case 5 the mid-session change.  Case 1
+	@# (White Men Can't Jump, compatibility row) and cases 2/6 (AvP under
+	@# the performance profile; AvP with a no-op idle-skip row, as a real
+	@# frontend reports defaults) need the private corpus; AvP's CRC is checked
+	@# against the seed first, as the per-title test above does.
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 4 --quiet
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 3 --quiet \
+		--option virtualjaguar_risc_idle_skip=enabled \
+		--option virtualjaguar_dram_timing=enabled
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 11 --quiet \
+		--option virtualjaguar_risc_idle_skip=enabled \
+		--option virtualjaguar_risc_clock_scale=2x
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 5 --quiet
+	@# #850 follow-ups, all on the in-tree yarc.j64 (never skip): the runtime
+	@# demotion's OSD notice (case 7, via a synthetic enhancement row), the
+	@# restart-required sublabel marker (8), cartridge/CD option visibility
+	@# surviving a definitions re-push (9) and a frontend that refuses the
+	@# visibility call (10).
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 7 --quiet
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 8 --quiet
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 9 --quiet \
+		--option virtualjaguar_risc_idle_skip=enabled \
+		--option virtualjaguar_dram_timing=enabled
+	./test/tools/test_option_explain ./$(TARGET) test/roms/yarc.j64 --case 10 --quiet
+	@rom=$$(bash scripts/find-rom.sh "White Men Can't Jump*.jag" "*White Men Can*"); \
+	if [ -n "$$rom" ]; then \
+		wmcj_crc=$$(python3 -c "import zlib,sys; print('0x%08X' % zlib.crc32(open(sys.argv[1],'rb').read()))" "$$rom" 2>/dev/null); \
+		if [ "$$wmcj_crc" = "0x14915F20" ]; then \
+			./test/tools/test_option_explain ./$(TARGET) "$$rom" --case 1 --quiet || exit 1; \
+		else \
+			bash scripts/test-skip.sh record "Option explanations (WMCJ preset notice)" \
+				"WMCJ ROM CRC $$wmcj_crc != 0x14915F20 (seed mismatch)"; \
+		fi; \
+	else \
+		bash scripts/test-skip.sh record "Option explanations (WMCJ preset notice)" \
+			"no ROM matching '*White Men Can*' in the private corpus"; \
+	fi
+	@avp=$$(bash scripts/find-rom.sh 'Alien vs Predator (1994).jag' '*Alien*Predator*.jag' '*Alien*Predator*.j64'); \
+	if [ -n "$$avp" ]; then \
+		avp_crc=$$(python3 -c "import zlib,sys; print('0x%08X' % zlib.crc32(open(sys.argv[1],'rb').read()))" "$$avp" 2>/dev/null); \
+		if [ "$$avp_crc" = "0xDC187F82" ]; then \
+			./test/tools/test_option_explain ./$(TARGET) "$$avp" --case 2 --quiet \
+				--option virtualjaguar_risc_idle_skip=enabled \
+				--option virtualjaguar_enhancement_profile=performance || exit 1; \
+			./test/tools/test_option_explain ./$(TARGET) "$$avp" --case 6 --quiet \
+				--option virtualjaguar_risc_idle_skip=enabled || exit 1; \
+		else \
+			bash scripts/test-skip.sh record "Option explanations (AvP suppression notice)" \
+				"AvP ROM CRC $$avp_crc != 0xDC187F82 (seed mismatch)"; \
+		fi; \
+	else \
+		bash scripts/test-skip.sh record "Option explanations (AvP suppression notice)" \
+			"no ROM matching 'Alien vs Predator*' in the private corpus"; \
+	fi
 
 	@# Disk control interface (#651): boot with NO content, then hand the
 	@# core a disc through the frontend-facing callbacks.  Case 1 asserts
@@ -2069,6 +2367,103 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 	@# in the `if [ -n "$$disc" ]` block, where it silently ran nowhere but
 	@# a corpus machine.
 	./test/tools/test_disk_control ./$(TARGET) --case 5 --quiet
+	@# Case 6 (#810): the Memory Track is exposed as SAVE_RAM from the first
+	@# query of a no-content boot, and a frontend-loaded .srm reaches mtMem.
+	@# Also disc-free, so it stays outside the corpus guard for the same
+	@# reason as case 5.
+	./test/tools/test_disk_control ./$(TARGET) --case 6 --quiet
+
+	@# Baldies HLE cutscene (#738): the boot classifier PASSED this title
+	@# while it was frozen from frame ~600 (it reaches game code and is
+	@# not thrashing -- it is just waiting on a dead clock), so the cover
+	@# has to be a freeze detector.  cd_wedge_probe exits 42 on 400
+	@# identical frames after frame 300; the unpatched core froze at
+	@# ~600, so 1200 frames is decisive and cheap.  Private corpus only.
+	@bal=$$(find -L test/roms/private -iname 'Baldies*Rev 1*.cue' 2>/dev/null | head -1); \
+	if [ -n "$$bal" ]; then \
+		$(MAKE) --no-print-directory test/tools/cd_wedge_probe >/dev/null || exit 1; \
+		if ./test/tools/cd_wedge_probe ./$(TARGET) "$$bal" --frames 1200 --arm 300 --freeze-frames 400 \
+				--option virtualjaguar_cd_boot_mode=hle >/dev/null 2>&1; then \
+			echo "  PASS: [baldies_hle_cutscene_progresses] no freeze in 1200 frames (#738)"; \
+		else \
+			echo "  FAIL: [baldies_hle_cutscene_progresses] Baldies froze under HLE (#738: stream marker misaligned?)"; exit 1; \
+		fi; \
+	else \
+		bash scripts/test-skip.sh record "Baldies HLE cutscene progression (#738)" "Baldies (USA) (Rev 1).cue not in the private corpus"; \
+	fi
+
+	@# Per-title disc rows (#747): disc rows are keyed by boot-stub CRC.
+	@# A synthetic disc row on Baldies' key must reach the boot decision on
+	@# the load path (pertitle 15; 16 is the non-matching control) and on a
+	@# disk-control insert (disk_control 9; 10 is the no-row control).  Case
+	@# 17 pins the key's cross-format stability: the CUE, CHD and CDI rips
+	@# of the same pressing must all log $$82B88060.  Private corpus only.
+	@bal=$$(find -L test/roms/private -iname 'Baldies*Rev 1*.cue' 2>/dev/null | head -1); \
+	if [ -n "$$bal" ]; then \
+		rc=0; \
+		./test/tools/test_pertitle_db ./$(TARGET) "$$bal" --case 15 --quiet || rc=1; \
+		./test/tools/test_pertitle_db ./$(TARGET) "$$bal" --case 16 --quiet || rc=1; \
+		./test/tools/test_disk_control ./$(TARGET) --disc "$$bal" --case 9 --quiet || rc=1; \
+		./test/tools/test_disk_control ./$(TARGET) --disc "$$bal" --case 10 --quiet || rc=1; \
+		for r in "$$bal" \
+		         "$$(find -L test/roms/private -iname 'Baldies*Rev 1*.chd' 2>/dev/null | head -1)" \
+		         "$$(find -L test/roms/private -iname 'baldies.cdi' 2>/dev/null | head -1)"; do \
+			[ -n "$$r" ] || continue; \
+			./test/tools/test_pertitle_db ./$(TARGET) "$$r" --case 17 --quiet \
+				--expect-stub 82B88060 || rc=1; \
+		done; \
+		exit $$rc; \
+	else \
+		bash scripts/test-skip.sh record "Per-title disc rows (#747)" "Baldies (USA) (Rev 1).cue not in the private corpus"; \
+	fi
+
+	@# Xenowings in-game video (#811): the GPU's object-list swap is
+	@# `load (r0),r2 / moveq #0,r2`, which only works because the external
+	@# load lands after the moveq (JTRM p.136, TOM bug 13).  Without that
+	@# OLP=0 and every gameplay frame is black.  Then the game's
+	@# self-modifying anti-tamper check at 68K $$350C needs the 68000
+	@# prefetch queue (m68kinterface.c), or the game drops back to its
+	@# loader a few frames in.  The tool waits for the menu, presses B,
+	@# waits for the loading screen and needs 600 consecutive lit 326-wide
+	@# playfield frames with no return to the loader.  Private corpus only.
+	@rom=$$(bash scripts/find-rom.sh 'xenowings.rom' '*xenowings*.rom' '*xenowings*.j64' '*xenowings*.jag'); \
+	if [ -n "$$rom" ]; then \
+		$(MAKE) --no-print-directory test/tools/xenowings_ingame_video >/dev/null || exit 1; \
+		./test/tools/xenowings_ingame_video ./$(TARGET) "$$rom" --quiet || exit 1; \
+	else \
+		bash scripts/test-skip.sh record "Xenowings in-game video (#811)" "no ROM matching '*xenowings*' in the private corpus"; \
+	fi
+
+	@# White Men Can't Jump intro logo (#736): the game's fade-in copies
+	@# out of a buffer its GPU is still decoding and relies on each blit
+	@# freezing the 68000 (JTRM v8 p.8, p.69).  With zero-time blits only
+	@# the logo's apex survived.  The titledb row turns on the blitter
+	@# bus-time model for this title; run at DEFAULT options so the row
+	@# is what is tested.  Private corpus only.
+	@rom=$$(bash scripts/find-rom.sh "White Men Can't Jump*.jag" "*White Men Can*"); \
+	if [ -n "$$rom" ]; then \
+		$(MAKE) --no-print-directory test/tools/wmcj_intro_logo >/dev/null || exit 1; \
+		./test/tools/wmcj_intro_logo ./$(TARGET) "$$rom" --quiet || exit 1; \
+	else \
+		bash scripts/test-skip.sh record "White Men Can't Jump intro logo (#736)" "no ROM matching '*White Men Can*' in the private corpus"; \
+	fi
+
+	@# White Men Can't Jump gameplay (#736): the attract-mode match flickered
+	@# at stock speed (tears, sprites dropping out for a field) because the
+	@# GPU was made to wait out each of its own blits; the titledb row now
+	@# charges the 68000 only.  fb_flicker_probe counts frames where a third
+	@# of the picture reverts to its state two frames earlier, and frames
+	@# spliced from two neighbours, over the demo (frames 1250-1850).  The
+	@# second run is the control: blitter_timing=enabled (the old row) must
+	@# EXCEED the limits, or the metric has gone blind.  Private corpus only.
+	@rom=$$(bash scripts/find-rom.sh "White Men Can't Jump*.jag" "*White Men Can*"); \
+	if [ -n "$$rom" ]; then \
+		$(MAKE) --no-print-directory test/tools/fb_flicker_probe >/dev/null || exit 1; \
+		./test/tools/fb_flicker_probe ./$(TARGET) "$$rom" --frames 1850 --window-start 1250 --max-big 54 --max-splice 6 --quiet || exit 1; \
+		./test/tools/fb_flicker_probe ./$(TARGET) "$$rom" --frames 1850 --window-start 1250 --max-big 54 --max-splice 6 --expect-flicker --option virtualjaguar_blitter_timing=enabled --quiet || exit 1; \
+	else \
+		bash scripts/test-skip.sh record "White Men Can't Jump gameplay flicker (#736)" "no ROM matching '*White Men Can*' in the private corpus"; \
+	fi
 
 	@bash scripts/test-skip.sh record "Disk control audio-disc insert (#651)" \
 		"no one-session (Red Book) disc in the private corpus"
@@ -2077,6 +2472,8 @@ test: test/test_dram_timing test/test_cheat test/test_event_queue test/test_jlin
 		rc=0; \
 		./test/tools/test_disk_control ./$(TARGET) --disc "$$disc" --case 1 --quiet || rc=1; \
 		./test/tools/test_disk_control ./$(TARGET) --disc "$$disc" --case 3 --quiet || rc=1; \
+		./test/tools/test_disk_control ./$(TARGET) --disc "$$disc" --case 7 --quiet || rc=1; \
+		./test/tools/test_disk_control ./$(TARGET) --disc "$$disc" --case 8 --option virtualjaguar_memory_track=disabled --quiet || rc=1; \
 		discb=$$(find -L test/roms/private -iname '*.cdi' -o -iname '*.cue' 2>/dev/null | sed -n 2p); \
 		if [ -n "$$discb" ]; then \
 			if ./test/tools/test_disk_control ./$(TARGET) --disc "$$disc" --disc-b "$$discb" --case 4 --quiet; then :; \
@@ -2283,6 +2680,10 @@ test/tools/perf_iface_witness: test/tools/perf_iface_witness.c
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
 		-o $@ test/tools/perf_iface_witness.c -ldl
 
+test/tools/test_cart_probe_video: test/tools/test_cart_probe_video.c test/tools/cart_boot_probe.c test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_cart_probe_video.c test/harness/harness.c -ldl -lm
+
 test/test_dram_timing: test/test_dram_timing.c src/core/bus_arbiter.c src/core/bus_arbiter.h
 	$(CC) -O2 -Wall -std=c99 -o $@ test/test_dram_timing.c src/core/bus_arbiter.c
 
@@ -2330,9 +2731,26 @@ test/test_m68k_irq_ssp: test/test_m68k_irq_ssp.c
 	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) \
 		-o $@ test/test_m68k_irq_ssp.c -ldl
 
+test/test_m68k_prefetch: test/test_m68k_prefetch.c
+	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) \
+		-o $@ test/test_m68k_prefetch.c -ldl
+
+
+# MMULT matrix-address counter regression (#1043).
+test/test_mmult: test/test_mmult.c test/test_framework.h
+	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) -o $@ $< -ldl
+
+# TOM hardware readback regression (#1044, #1045).
+test/test_tom_readback: test/test_tom_readback.c test/test_framework.h
+	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) -o $@ $< -ldl
+
 test/test_gpu_ops: test/test_gpu_ops.c
 	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) \
 		-o $@ test/test_gpu_ops.c -ldl
+
+test/test_gpu_interleave: test/test_gpu_interleave.c
+	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) \
+		-o $@ test/test_gpu_interleave.c -ldl
 
 test/test_dsp_ops: test/test_dsp_ops.c
 	$(CC) -O2 -Wall -Wno-unused-function -std=c99 $(INCFLAGS) \
@@ -2386,6 +2804,10 @@ test/tools/i2s_lag_probe: test/tools/i2s_lag_probe.c test/harness/harness.c test
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
 		-o $@ test/tools/i2s_lag_probe.c test/harness/harness.c -ldl -lm
 
+test/tools/kart_line_probe: test/tools/kart_line_probe.c test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/kart_line_probe.c test/harness/harness.c -ldl -lm
+
 test/test_memtrack: test/test_memtrack.c src/core/memtrack.c src/core/memtrack.h
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
 		-o $@ test/test_memtrack.c src/core/memtrack.c -lm
@@ -2410,10 +2832,52 @@ test/tools/test_disk_control: test/tools/test_disk_control.c \
 		test/harness/harness.c \
 		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
 
+# Freeze detector used by the Baldies HLE cutscene check below (#738).
+test/tools/cd_wedge_probe: test/tools/cd_wedge_probe.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 -I. $(INCFLAGS) \
+		-o $@ test/tools/cd_wedge_probe.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# Xenowings in-game video (#811): state-driven menu -> gameplay check.
+test/tools/xenowings_ingame_video: test/tools/xenowings_ingame_video.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 -I. -I./test/harness $(INCFLAGS) \
+		-o $@ test/tools/xenowings_ingame_video.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# White Men Can't Jump gameplay flicker (#736): framebuffer tear/revert metric.
+test/tools/fb_flicker_probe: test/tools/fb_flicker_probe.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 -I. -I./test/harness $(INCFLAGS) \
+		-o $@ test/tools/fb_flicker_probe.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# White Men Can't Jump intro logo (#736): blit-vs-GPU-decoder race.
+test/tools/wmcj_intro_logo: test/tools/wmcj_intro_logo.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 -I. -I./test/harness $(INCFLAGS) \
+		-o $@ test/tools/wmcj_intro_logo.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
 test/tools/test_pertitle_db: test/tools/test_pertitle_db.c \
 		test/harness/harness.c test/harness/harness.h
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
 		-o $@ test/tools/test_pertitle_db.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# Option explanations (#841): OSD notices + amended option sublabels.
+# gnu99, not c99: harness.c uses POSIX (dlopen/strdup/clock_gettime), which
+# glibc hides from a strictly-conforming translation unit.
+test/tools/test_option_explain: test/tools/test_option_explain.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=gnu99 $(INCFLAGS) \
+		-o $@ test/tools/test_option_explain.c \
 		test/harness/harness.c \
 		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
 
@@ -2643,6 +3107,21 @@ test/test_state_compat: test/test_state_compat.c \
 # Jaguar GameDrive (JagGD) detection + banking.  Synthetic-only: builds
 # its own probe cartridge images at runtime, no private ROMs needed.
 # Needs jgd*/JGD* from the wide test symbol set.
+JAGGD_FS_TEST_LC = libretro-common/streams/file_stream.c \
+	libretro-common/vfs/vfs_implementation.c \
+	libretro-common/compat/compat_strl.c libretro-common/string/stdstring.c \
+	libretro-common/encodings/encoding_utf.c libretro-common/compat/fopen_utf8.c \
+	libretro-common/file/file_path.c libretro-common/file/file_path_io.c \
+	libretro-common/time/rtime.c libretro-common/compat/compat_strcasestr.c \
+	libretro-common/compat/compat_posix_string.c
+
+test/test_jaggd_fs: test/test_jaggd_fs.c src/core/jaggd_fs.c src/core/jaggd_fs.h
+	@# gnu99, not c99: under strict ISO mode glibc hides the POSIX calls
+	@# (lstat, strdup, fileno, ftruncate) that jaggd_fs.c and the linked
+	@# libretro-common sources use, and Clang rejects the implicit decls.
+	$(CC) -O2 -std=gnu99 $(INCFLAGS) -D__LIBRETRO__ \
+		-o $@ test/test_jaggd_fs.c src/core/jaggd_fs.c $(JAGGD_FS_TEST_LC)
+
 test/test_jgd: test/test_jgd.c \
 		test/harness/harness.c test/harness/harness.h \
 		src/core/state.h src/core/jaggd.h
@@ -2679,6 +3158,14 @@ test/tools/test_wedge_spin: test/tools/test_wedge_spin.c \
 		test/harness/harness.c \
 		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
 
+test/tools/test_music_demo_dsp_bank: test/tools/test_music_demo_dsp_bank.c \
+		test/harness/harness.c test/harness/harness.h \
+		test/harness/dsp_probe.c test/harness/dsp_probe.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_music_demo_dsp_bank.c \
+		test/harness/harness.c test/harness/dsp_probe.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
+
 test/tools/dsp_idle_probe_falsify: test/tools/dsp_idle_probe_falsify.c \
 		test/harness/harness.c test/harness/harness.h
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
@@ -2703,6 +3190,15 @@ test/tools/gpu_idle_probe_falsify: test/tools/gpu_idle_probe_falsify.c \
 		test/harness/harness.c \
 		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
 
+# Idle-skip exactness under a non-stock RISC clock scale; run twice (skip
+# off / on) by the `test` target and the digests compared.
+test/tools/idle_skip_scale_ab: test/tools/idle_skip_scale_ab.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/idle_skip_scale_ab.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
+
 # Not built by `test`: an A/B measurement harness, not an assertion.
 test/tools/gpu_idle_ab: test/tools/gpu_idle_ab.c \
 		test/harness/harness.c test/harness/harness.h
@@ -2715,6 +3211,25 @@ test/test_frontend_pacing: test/test_frontend_pacing.c \
 		test/harness/harness.c test/harness/harness.h
 	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
 		-o $@ test/test_frontend_pacing.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
+
+# Private frontend event channel (src/core/vj_frontend_ext.h) opt-in contract +
+# free-form clock-scale parsing.
+test/test_frontend_ext: test/test_frontend_ext.c \
+		src/core/vj_frontend_ext.h test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/test_frontend_ext.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
+
+# App debug interface (src/debug/vj_debug_iface.h, src/debug/vjdebug.c) driven the
+# way the standalone app drives it: private HELLO, SET_DEBUG_IFACE, a scripted host.
+test/test_debug_iface: test/test_debug_iface.c \
+		src/debug/vj_debug_iface.h src/core/vj_frontend_ext.h \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/test_debug_iface.c \
 		test/harness/harness.c \
 		$(if $(filter Linux,$(shell uname -s)),-ldl -lrt) -lm
 
@@ -2747,6 +3262,93 @@ test/test_boot_config: test/test_boot_config.c
 test/test_cart_format: test/test_cart_format.c
 	$(CC) -O2 -Wall -Wno-unused-function -Wno-unused-variable -std=c99 $(INCFLAGS) \
 		-o $@ test/test_cart_format.c -ldl
+
+test/test_crash_detect_cd_wedge: test/test_crash_detect_cd_wedge.c
+	$(CC) -O2 -Wall -std=c99 -o $@ test/test_crash_detect_cd_wedge.c -ldl
+
+test/test_crash_detect_inframe: test/test_crash_detect_inframe.c
+	$(CC) -O2 -Wall -std=c99 -o $@ test/test_crash_detect_inframe.c -ldl
+
+# Uploaded-executable ILLEGAL park (#800): harness tool, needs the wide
+# test ABI for m68k_get_reg.
+# Never-ending blit -> hung emulated blitter (#800/#794).
+test/tools/test_blitter_hung: test/tools/test_blitter_hung.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_blitter_hung.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# Club Drive GPU runaway regression (#611): harness tool, needs the wide
+# test ABI for GPUGetPC.
+test/tools/test_club_drive_611: test/tools/test_club_drive_611.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_club_drive_611.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# Timing-campaign S0 gates (docs/timing-campaign-plan.md): Doom pace gate
+# (fields/flip + GPU busy-time) and the Checkered Flag overcharge canary.
+# Both need the wide test ABI (gpu_busy_*, jaguarMainRAM).
+test/tools/test_doom_pace_gate: test/tools/test_doom_pace_gate.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_doom_pace_gate.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+# Timing-campaign S2 bus-traffic census probe (not in `make test`: a
+# measurement tool, run by hand; needs TEST_EXPORTS=1, blitter phrase
+# counts additionally BENCH_PROFILE=1).
+test/tools/bus_census_probe: test/tools/bus_census_probe.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/bus_census_probe.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_cf_canary: test/tools/test_cf_canary.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_cf_canary.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_upload_illegal_park: test/tools/test_upload_illegal_park.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_upload_illegal_park.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_flipout_851: test/tools/test_flipout_851.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_flipout_851.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_ffyl_856: test/tools/test_ffyl_856.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_ffyl_856.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_ruiner_866: test/tools/test_ruiner_866.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_ruiner_866.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
+
+test/tools/test_raw_binary_boot: test/tools/test_raw_binary_boot.c \
+		test/harness/harness.c test/harness/harness.h
+	$(CC) -O2 -Wall -std=c99 $(INCFLAGS) \
+		-o $@ test/tools/test_raw_binary_boot.c \
+		test/harness/harness.c \
+		$(if $(filter Linux,$(shell uname -s)),-ldl) -lm
 
 test/test_cart_needs_bios: test/test_cart_needs_bios.c test/harness/harness.c test/harness/harness.h
 	$(CC) -O2 -Wall -Wno-unused-function -Wno-unused-variable -std=c99 $(INCFLAGS) \

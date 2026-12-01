@@ -151,7 +151,10 @@ extern uint8_t jagMemSpace[];
  * Cart-mode SSP=0x4000 matches what the real BIOS leaves behind on a
  * cart boot.  RAM-loaded executables (.abs/.cof/JagServer) park SSP at
  * the top of main RAM (0x200000) so the first push doesn't land inside
- * loaded code. */
+ * loaded code.
+ * The USER stack pointer is deliberately left alone: the real boot ROM
+ * never writes USP (no MOVE An,USP in the Series K or Model M image), so
+ * a cart that drops to user mode must seed it first; see #1165. */
 #define HLE_SSP_CART            0x00004000
 #define HLE_SSP_RAMLOAD         0x00200000
 
@@ -183,9 +186,16 @@ extern uint8_t jagMemSpace[];
 #define M68K_OP_RTE             0x4E73
 /* Series K halt island at boot-ROM offset $5DC: ILLEGAL then BRA.S *
  * ($60FE).  Cart-BIOS mode parks unset exception vectors here so a
- * trap cannot execute PRNG-filled RAM.  Sticky: this BIOS image never
+ * trap cannot run through an unset (zero) vector.  Sticky: this BIOS image never
  * writes a vector table of its own. */
 #define BIOS_ROM_PARK_PC        0x00E005DC
+
+/* Uploaded-executable illegal-instruction park (issue #800).  The same
+ * guard file.c has always installed for Alpine and JagServer images:
+ * vector 4 -> $1000, and $1000 = BRA.S * ($60FE).  See JaguarReset. */
+#define M68K_VEC_ILLEGAL        0x0010
+#define UPLOAD_ILLEGAL_PARK_PC  0x00001000
+#define M68K_OP_BRA_SELF        0x60FE
 
 /* Cart header: byte 0 of the 4-byte CARTRIDGE block at $800400.
  * Bits 1-4 of this byte are the MEMCON1 ROM bus-width/speed bits the
@@ -384,6 +394,7 @@ void M68KInstructionHook(void)
 
    pcQPtr++;
    pcQPtr &= 0x3FF;
+   VJT_BUS_M68K_INSN(m68kPC, regs.remainingCycles);
 
 #if !defined(VJ_GDB_STUB_DISABLE_HOOKS) && !defined(VJ_GDB_STUB_DISABLE_68K_HOOK)
    /* GDB stub (issue #652): one load of a hot global, one never-taken
@@ -483,6 +494,7 @@ static int m68kBusNoCharge = 0;
    do { \
       if (busArbiter.enabled && !m68kBusNoCharge) \
          regs.remainingCycles -= (int32_t)bus_arbiter_m68k_access((addr), (naccesses), m68kClockScalePct); \
+      VJT_BUS_M68K((addr), (naccesses), m68kBusNoCharge); \
    } while (0)
 
 /* A 68000 READ from GPU local RAM samples the state of a coprocessor that
@@ -541,7 +553,7 @@ unsigned int m68k_read_memory_8(unsigned int address)
     * the tree ever arms them, so this is a single global-bool check,
     * false in every session without an attached debugger. isWrite=0. */
    if (bpmActive)
-      GDBMemWatchHit(address, 0);
+      GDBMemWatchHit(address, 1u, 0);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -589,7 +601,7 @@ unsigned int m68k_read_memory_16(unsigned int address)
 #ifdef ALPINE_FUNCTIONS
    /* GDB stub (issue #652): see m68k_read_memory_8 above. isWrite=0. */
    if (bpmActive)
-      GDBMemWatchHit(address, 0);
+      GDBMemWatchHit(address, 2u, 0);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -636,7 +648,7 @@ unsigned int m68k_read_memory_32(unsigned int address)
 #ifdef ALPINE_FUNCTIONS
    /* GDB stub (issue #652): see m68k_read_memory_8 above. isWrite=0. */
    if (bpmActive)
-      GDBMemWatchHit(address, 0);
+      GDBMemWatchHit(address, 4u, 0);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -695,6 +707,15 @@ unsigned int m68k_read_memory_32(unsigned int address)
  * coprocessor, so let the GPU catch up to where the 68000 already is inside
  * this scheduler slice before the 68000 goes any further.  Full explanation on
  * gpuSliceBudget in gpu.c (issue #138).
+ *
+ * The catch-up runs BEFORE the write lands.  Run after it, the GPU spends the
+ * cycles that precede the write with the write already visible: a short GPU
+ * job posted by the write can finish, and its CPU interrupt be taken, before
+ * the 68000 reaches the very next instruction.  Myst's movie decoder posts a
+ * job then executes `stop #$2000` with only the GPU interrupt enabled; the
+ * interrupt had already been serviced, so the 68000 slept forever (black
+ * screen after the Cyan logo).  On silicon the GPU cannot finish a job
+ * between two consecutive 68000 instructions.
  *
  * m68kInLongWrite suppresses the sync for the two halves of a 68000 long
  * write, which reaches TOM as two word writes: the GPU must never observe a
@@ -804,7 +825,7 @@ void m68k_write_memory_8(unsigned int address, unsigned int value)
 #ifdef ALPINE_FUNCTIONS
    /* GDB stub (issue #652): see m68k_read_memory_8 above. isWrite=1. */
    if (bpmActive)
-      GDBMemWatchHit(address, 1);
+      GDBMemWatchHit(address, 1u, 1);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -816,13 +837,17 @@ void m68k_write_memory_8(unsigned int address, unsigned int value)
     * argument is not masked to the access width (byte stores can
     * arrive sign-extended into the upper 24 bits), unlike
     * JaguarWriteByte's uint8_t parameter, so mask here to match its
-    * record shape. */
-   VJT_WATCH_WR(address, value & 0xFFu, M68K);
+    * record shape.  Emitted after the sync so a trace orders the GPU/DSP
+    * events of the catch-up before the write they precede. */
    M68K_BUS_CHARGE(address, 1);
+   M68KGPURAMSync(address, 1);
+   VJT_WATCH_WR(address, value & 0xFFu, M68K);
 
    // Note that the Jaguar only has 2M of RAM, not 4!
    if ((address >= 0x000000) && (address <= 0x1FFFFF))
    {
+      if (M68K_PF_NEAR(address, 1))
+         M68KPrefetchSnoop(address, 1);   /* self-modifying code, #811 */
       if (blitMemoMode)
          BlitMemoWriteHook(address, 1, value);
       jaguarMainRAM[address] = value;
@@ -848,8 +873,6 @@ void m68k_write_memory_8(unsigned int address, unsigned int value)
       JERRYWriteByte(address, value, M68K);
    else
       jaguar_unknown_writebyte(address, value, M68K);
-
-   M68KGPURAMSync(address, 1);
 }
 
 
@@ -858,7 +881,7 @@ void m68k_write_memory_16(unsigned int address, unsigned int value)
 #ifdef ALPINE_FUNCTIONS
    /* GDB stub (issue #652): see m68k_read_memory_8 above. isWrite=1. */
    if (bpmActive)
-      GDBMemWatchHit(address, 1);
+      GDBMemWatchHit(address, 2u, 1);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -868,26 +891,24 @@ void m68k_write_memory_16(unsigned int address, unsigned int value)
     * one 68K bus write, including the half that only reaches the
     * GPU/DSP RISC-local latch below and not memory yet.  Masked to 16
     * bits to match JaguarWriteWord's record shape -- see the mask note
-    * in m68k_write_memory_8. */
-   VJT_WATCH_WR(address, value & 0xFFFFu, M68K);
+    * in m68k_write_memory_8, and for why it follows the sync. */
    M68K_BUS_CHARGE(address, 1);
+   /* Before the write, not after: the latch-only half occupies the bus
+    * like a committing write, and either way the GPU must not observe
+    * the new value in cycles that precede it (see M68KGPURAMSync). */
+   M68KGPURAMSync(address, 2);
+   VJT_WATCH_WR(address, value & 0xFFFFu, M68K);
 
    /* GPU/DSP local RAM is a 16-bit port with a commit-on-partner latch --
     * see M68KRiscWordLatch. */
    if (M68KRiscWordLatch(address, value))
-   {
-      /* The half that only latches still occupies the bus, so the GPU
-       * must be run up to this access exactly as it is for a committing
-       * write.  Without this, GPU work that logically falls between the
-       * two halves gets executed after the commit instead of before it,
-       * and would observe the new longword a half-write early. */
-      M68KGPURAMSync(address, 2);
       return;
-   }
 
    // Note that the Jaguar only has 2M of RAM, not 4!
    if ((address >= 0x000000) && (address <= 0x1FFFFE))
    {
+      if (M68K_PF_NEAR(address, 2))
+         M68KPrefetchSnoop(address, 2);   /* self-modifying code, #811 */
       if (blitMemoMode)
          BlitMemoWriteHook(address, 2, value);
       SET16(jaguarMainRAM, address, value);
@@ -918,8 +939,6 @@ void m68k_write_memory_16(unsigned int address, unsigned int value)
    {
       jaguar_unknown_writeword(address, value, M68K);
    }
-
-   M68KGPURAMSync(address, 2);
 }
 
 
@@ -928,7 +947,7 @@ void m68k_write_memory_32(unsigned int address, unsigned int value)
 #ifdef ALPINE_FUNCTIONS
    /* GDB stub (issue #652): see m68k_read_memory_8 above. isWrite=1. */
    if (bpmActive)
-      GDBMemWatchHit(address, 1);
+      GDBMemWatchHit(address, 4u, 1);
 #endif
 
    // Musashi does this automagically for you, UAE core does not :-P
@@ -946,17 +965,25 @@ void m68k_write_memory_32(unsigned int address, unsigned int value)
        * `value` already matches JaguarWriteLong's record shape. */
       VJT_WATCH_WR(address, value, M68K);
       M68K_BUS_CHARGE(address, 2);
+      if (M68K_PF_NEAR(address, 4))
+         M68KPrefetchSnoop(address, 4);   /* self-modifying code, #811 */
       if (blitMemoMode)
          BlitMemoWriteHook(address, 4, value);
       SET32(jaguarMainRAM, address, value);
       return;
    }
+   /* Charge both bus cycles up front so the catch-up covers the whole long
+    * access, as it does for the 8/16-bit paths (charge, then sync, then
+    * write); the halves below then run uncharged to avoid billing twice. */
+   M68K_BUS_CHARGE(address, 1);
+   M68K_BUS_CHARGE((address + 2) & 0x00FFFFFF, 1);
+   M68KGPURAMSync(address, 4);
    m68kInLongWrite++;
+   m68kBusNoCharge++;
    m68k_write_memory_16(address, value >> 16);
    m68k_write_memory_16(address + 2, value & 0xFFFF);
+   m68kBusNoCharge--;
    m68kInLongWrite--;
-
-   M68KGPURAMSync(address, 4);
 }
 
 /* Disassemble M68K instructions at the given offset */
@@ -998,6 +1025,7 @@ uint8_t JaguarReadByte(uint32_t offset, uint32_t who)
     * after the mask for the same reason. */
    offset &= 0xFFFFFF;
    VJT_WATCH_RD(offset, 0, who);
+   VJT_BUS_DSP(who, offset, 1);
    if (blitMemoRecording)
       BlitMemoNoteRead(offset, 1);
 
@@ -1029,6 +1057,7 @@ uint16_t JaguarReadWord(uint32_t offset, uint32_t who)
    /* Mask before the watch check -- see JaguarReadByte. */
    offset &= 0xFFFFFF;
    VJT_WATCH_RD(offset, 0, who);
+   VJT_BUS_DSP(who, offset, 1);
    if (blitMemoRecording)
       BlitMemoNoteRead(offset, 2);
 
@@ -1061,6 +1090,7 @@ void JaguarWriteByte(uint32_t offset, uint8_t data, uint32_t who)
    /* Mask before the watch check -- see JaguarReadByte. */
    offset &= 0xFFFFFF;
    VJT_WATCH_WR(offset, data, who);
+   VJT_BUS_DSP(who, offset, 1);
    if (blitMemoMode)
       BlitMemoWriteHook(offset, 1, data);
 
@@ -1115,6 +1145,7 @@ void JaguarWriteWord(uint32_t offset, uint16_t data, uint32_t who)
    /* Mask before the watch check -- see JaguarReadByte. */
    offset &= 0xFFFFFF;
    VJT_WATCH_WR(offset, data, who);
+   VJT_BUS_DSP(who, offset, 1);
    if (blitMemoMode)
       BlitMemoWriteHook(offset, 2, data);
 
@@ -1167,8 +1198,10 @@ uint32_t JaguarReadLong(uint32_t offset, uint32_t who)
     * Row-change overhead is added per rendered object in op.c. */
    if (busArbiter.enabled && who == OP)
       bus_arbiter_op_charge(1);
+   VJT_BUS_OP(who, 1);
    if (addr < 0x800000)
    {
+      VJT_BUS_DSP(who, addr, 2);
       /* Fast path: bypasses JaguarReadWord, so the watch check there
        * never sees this access -- check it here instead.  Use addr
        * (already masked to 24 bits above), not offset, so a caller
@@ -1192,6 +1225,7 @@ void JaguarWriteLong(uint32_t offset, uint32_t data, uint32_t who)
     * long. Row-change overhead is added per rendered object in op.c. */
    if (busArbiter.enabled && who == OP)
       bus_arbiter_op_charge(1);
+   VJT_BUS_OP(who, 1);
    /* CDDA-DIAG (Primal Rage): $F1B274 is the game's DSP command mailbox --
     * cmd 1 enables the DSP ISR's CD-audio mix (r20), cmd 2 disables.  The
     * missing "cmd 1" write is the open question in
@@ -1207,6 +1241,7 @@ void JaguarWriteLong(uint32_t offset, uint32_t data, uint32_t who)
        * never sees this access -- check it here instead.  Use addr
        * (already masked to 24 bits above) -- see JaguarReadLong. */
       VJT_WATCH_WR(addr, data, who);
+      VJT_BUS_DSP(who, addr, 2);
       if (blitMemoMode)
          BlitMemoWriteHook(addr, 4, data);
       SET32(jaguarMainRAM, addr, data);
@@ -1318,8 +1353,8 @@ void HalflineCallback(void)
    gpuPCSample[m68kPCSampleIdx & 0x1FFF] = GPUGetPC();
    m68kPCSampleIdx++;
 #endif
-   uint16_t vp           = TOMReadWord(0xF0003E, JAGUAR) + 1;
-   uint16_t vi           = TOMReadWord(0xF0004E, JAGUAR);
+   uint16_t vp           = TOMGetVP() + 1;
+   uint16_t vi           = TOMGetVI();
 
    vc++;
 
@@ -1367,6 +1402,7 @@ void HalflineCallback(void)
          charge = halfclks;
       busArbiter.m68k_pending_stall += charge;
    }
+   VJT_BUS_HALFLINE((uint32_t)vc);
 
    /* Blitter bus-time window decays with real time: a blit finishes on
     * its own whether or not anyone is watching (blitter_mmio.c). */
@@ -1417,25 +1453,25 @@ void JaguarReset(void)
     * write-protected, SPI idle; the game re-runs GD_Install itself. */
    JGDReset();
 
-   // Contents of local RAM are quasi-stable; we simulate this by randomizing RAM contents.
-   // Skip over any region where a RAM-loaded executable resides so we don't wipe it out.
-   // In HLE (no-BIOS) mode, zero-fill instead: the real BIOS clears most of RAM
-   // during its init, and many games assume zeroed working memory.
-   if (vjs.useJaguarBIOS)
-   {
-      JaguarSeedPRNG(12345);
-      /* Skip RAM[0..7] (SSP + initial PC vector); fill the rest unless
-       * a RAM-loaded executable lives in this address range. */
-      for(i = 8; i < JAGUAR_RAM_SIZE; i += 4)
-      {
-         uint32_t r = JaguarRand();
-         if (jaguarLoadedRAMEnd > jaguarLoadedRAMStart
-             && i >= jaguarLoadedRAMStart && i < jaguarLoadedRAMEnd)
-            continue;
-         SET32(jaguarMainRAM, i, r);
-      }
-   }
-   else
+   /* Power-on RAM: zero-fill RAM[8..] in BOTH boot modes, skipping any
+    * region where a RAM-loaded executable resides (RAM[0..7] is the
+    * SSP + initial PC vector, set below).
+    *
+    * BIOS mode used to fill with a per-word xorshift PRNG to model
+    * undefined DRAM contents.  Real DRAM powers up in near-uniform runs,
+    * not independent random words, and the boot ROM does NOT clear RAM
+    * (frame-610 dumps show $3D000-$FE000 untouched -- so HLE's zero fill
+    * is not "what the BIOS does" either).  The per-word values broke
+    * Fight For Your Life (1996) under BIOS (#856): it sizes a byte fill
+    * from $F9A90, which nothing ever writes; the PRNG word overran the
+    * fill into the GPU parameter block and the GPU job ran away.  Zero
+    * (or $FFFFFFFF) there boots clean.  A uniform fill keeps BIOS and
+    * HLE starting from the same memory.  Known cost: size-coded BootIntros
+    * that seed from power-on RAM (JaGol's Game of Life) get an empty
+    * field.  $FF instead was tried for v3.8.0 and broke homebrew that
+    * expects zeroed BSS (BadCode4, Jaguar Server examples, Mandelbrot).
+    * Tracked in #876.  (JaguarInit's PRNG fill is
+    * overwritten here on every reset.) */
    {
       if (preserveEnd > preserveStart)
       {
@@ -1467,15 +1503,16 @@ void JaguarReset(void)
    {
       memcpy(jaguarMainRAM, jagMemSpace + 0xE00000, 8);
 
-      /* Cart BIOS only.  JaguarReset PRNG-fills RAM[8..] (vectors 2-255)
-       * to mimic power-on DRAM.  Series K never installs a vector table;
+      /* Cart BIOS only.  RAM[8..] (vectors 2-255) is not a real vector
+       * table at this point (zero-filled above; it used to be PRNG-filled,
+       * #856).  Series K never installs a vector table;
        * it copies SSP+PC, copies workspace to $5000, then a 60-byte
        * trampoline to $400-$43B (LEA $400 / JMP $400) -- not the vectors.
        * A GPU-only jagcrypt cart (Fountain, #469) therefore leaves the
        * 68K with no program after that trampoline.  Illegal/F-line
        * fetches through PRNG vectors smash GPU RAM / G_PC; the core
        * then presents 1024-wide frames and RetroArch aborts (max_width
-       * is 652).
+       * is TOM_MAX_VIDEO_WIDTH, 704).
        *
        * Park traps at the boot ROM BRA.S * ($E005DC), not a RAM stub:
        * the $400 trampoline would overwrite an HLE-style RTE there.
@@ -1500,6 +1537,38 @@ void JaguarReset(void)
          ? HLE_SSP_RAMLOAD : HLE_SSP_CART;
       SET32(jaguarMainRAM, 0, hleSSP);
       SET32(jaguarMainRAM, 4, jaguarRunAddress);
+
+      /* Uploaded executables (raw BJL binaries, .abs, .cof, JagServer --
+       * anything that is not a cartridge) carry no vector table, and many
+       * end their 68K main with ILLEGAL: the Alpine/BJL idiom for "drop
+       * into the debugger", leaving the GPU/OP to run the demo.  The
+       * cartridge HLE path below installs RTE stubs and file.c guards
+       * Alpine/JagServer images, but raw binaries and .abs files got
+       * nothing, so the trap jumped through a zero vector to $0, ran the
+       * vector table as code and walked the stack down through $0,
+       * $FFxxxx and into TOM, where the 68K's own exception frames land
+       * on the blitter's B_COUNT/B_CMD ($F0A238 reaches $F02238 through
+       * TOMWriteWord's offset &= $FF3FFF) and start blits.  Those are
+       * 1bpp phrase-mode blits the hardware never finishes (INNER.NET
+       * counts only dstxp[0] below 8bpp), which hung retro_run under the
+       * accurate blitter (issue #800: DEMO1 (bin), DEMO1B, Ladybug).
+       * A wrongly inferred load address crashes into the same runaway
+       * (Chroma-Luma (bin), JagMania (Jul 8): linked at $5000, loaded at
+       * $4000 -- fixed in file.c, issue #818).
+       *
+       * Park ONLY vector 4 (illegal instruction), the same guard file.c
+       * uses, re-armed here so it also survives retro_reset()'s RAM
+       * clear.  Skipped when the loaded image covers the vector or the
+       * park loop, and for CD content (ILLEGAL is a deliberate halt
+       * there). */
+      if (!jaguarCartInserted && !bootConfig.isCDGame
+            && !(jaguarLoadedRAMEnd > jaguarLoadedRAMStart
+               && jaguarLoadedRAMStart < UPLOAD_ILLEGAL_PARK_PC + 2
+               && jaguarLoadedRAMEnd > M68K_VEC_ILLEGAL))
+      {
+         SET32(jaguarMainRAM, M68K_VEC_ILLEGAL, UPLOAD_ILLEGAL_PARK_PC);
+         SET16(jaguarMainRAM, UPLOAD_ILLEGAL_PARK_PC, M68K_OP_BRA_SELF);
+      }
    }
 
    TOMReset();
@@ -1637,6 +1706,10 @@ void JaguarDone(void)
    JERRYDone();
    JGDDone();
    m68k_done();
+   /* The cart window is static storage: drop this title's image and its
+    * mirrors so the next load (a CD BIOS staged as a cart, a smaller cart)
+    * does not see them.  Stops short of the CDROM overlay at $DFFF00. */
+   memset(jagMemSpace + 0x800000, 0, 0x5FFF00);
 }
 
 uint8_t * GetRamPtr(void)
@@ -1644,6 +1717,36 @@ uint8_t * GetRamPtr(void)
    return jaguarMainRAM;
 }
 
+
+/* Slice progress for JaguarSliceElapsedUs().  Never serialized: a
+ * savestate is taken between frames, where all of it is back at its
+ * idle value. */
+static bool     m68kSliceActive = false;
+static uint32_t m68kSliceStall  = 0;	/* 68K cycles stalled before executing */
+static uint32_t m68kSliceBudget = 0;	/* cycles handed to m68k_execute() */
+static double   sliceDoneUs     = 0.0;
+
+double JaguarSliceElapsedUs(void)
+{
+   double cycleUs = vjs.hardwareTypeNTSC ? M68K_CYCLE_IN_USEC
+                                         : M68K_CYCLE_PAL_IN_USEC;
+   int run;
+
+   if (!m68kSliceActive)
+      return sliceDoneUs;
+
+   /* m68k_cycles_run() is not monotonic after m68k_end_timeslice() (see
+    * its comment); the budget bound keeps it inside the slice. */
+   run = m68k_cycles_run();
+   if (run < 0)
+      run = 0;
+   if ((uint32_t)run > m68kSliceBudget)
+      run = (int)m68kSliceBudget;
+
+   /* Executed cycles are scaled cycles; wall time is unscaled. */
+   return ((double)m68kSliceStall
+         + (double)run * 100.0 / (double)m68kClockScalePct) * cycleUs;
+}
 
 /* Run a 68K slice minus any pending OP-fetch/refresh stall.  pending
  * is in system clocks; the 68K runs at system/2, so two pending clocks
@@ -1653,6 +1756,7 @@ uint8_t * GetRamPtr(void)
 static void M68KExecuteWithStalls(uint32_t cycles)
 {
    uint32_t stall;
+   m68kSliceStall = 0;
    /* The drain is deliberately NOT gated on busArbiter.enabled: the
     * pending-stall channel is shared by the dram_timing model (whose
     * charge sites gate on the option) and blitter bus-time charges
@@ -1679,6 +1783,8 @@ static void M68KExecuteWithStalls(uint32_t cycles)
          stall = cycles - keep;
       busArbiter.m68k_pending_stall -= stall << 1;
       cycles -= stall;
+      m68kSliceStall = stall;
+      VJT_BUS_M68K_STALL(stall);
       /* A slice fully consumed by stall must not fall through to
        * m68k_execute(0): the UAE core's main loop is a do/while, so
        * even a zero-cycle budget executes exactly one instruction --
@@ -1708,10 +1814,18 @@ static void M68KExecuteWithStalls(uint32_t cycles)
       m68kScaleAccum  = (uint32_t)(budget % 100u);
       if (scaled == 0)
          return;
+      m68kSliceBudget = scaled;
+      m68kSliceActive = true;
       m68k_execute(scaled);
+      m68kSliceActive = false;
+      VJT_BUS_M68K_END(regs.remainingCycles);
       return;
    }
+   m68kSliceBudget = cycles;
+   m68kSliceActive = true;
    m68k_execute(cycles);
+   m68kSliceActive = false;
+   VJT_BUS_M68K_END(regs.remainingCycles);
 }
 
 
@@ -1760,8 +1874,10 @@ void JaguarExecuteNew(void)
          VJP_ENTER(VJP_M68K);
          M68KExecuteWithStalls(USEC_TO_M68K_CYCLES(timeDelta));
          VJP_LEAVE(VJP_M68K);
+         sliceDoneUs = timeDelta;
          GPUExec(GPUSliceRemaining());
          DSPExec(DSPSliceRemaining());
+         sliceDoneUs = 0.0;
          SubtractEventTimes(timeDelta, EVENT_MAIN);
          HandleNextEvent(EVENT_JERRY);
       }
@@ -1780,8 +1896,10 @@ void JaguarExecuteNew(void)
          VJP_ENTER(VJP_M68K);
          M68KExecuteWithStalls(USEC_TO_M68K_CYCLES(timeDelta));
          VJP_LEAVE(VJP_M68K);
+         sliceDoneUs = timeDelta;
          GPUExec(GPUSliceRemaining());
          DSPExec(DSPSliceRemaining());
+         sliceDoneUs = 0.0;
          SubtractEventTimes(timeDelta, EVENT_JERRY);
          HandleNextEvent(EVENT_MAIN);
       }

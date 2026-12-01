@@ -33,6 +33,7 @@
 #include "jaguar.h"
 #include "m68000/m68kinterface.h"
 #include "tom.h"
+#include "risc_div.h"
 #include "event.h"
 #include "settings.h"
 #include "blit_memo.h"
@@ -44,6 +45,11 @@
 
 // Seems alignment in loads & stores was off...
 #define GPU_CORRECT_ALIGNMENT
+/* store (r15+rn) was the only long form left unaligned in GPU local RAM.
+ * Hardware drops A1:A0 for every local-RAM access (MiSTer gpu_mem.v:
+ * ram_addr[11:2] = dataddr[11:2], independent of opcode); Ruiner Pinball
+ * patches movei immediates through it at word-aligned addresses (#866). */
+#define GPU_CORRECT_ALIGNMENT_STORE
 
 /* Bus contention: accumulates stall cycles for GPU external memory
  * accesses within a single instruction.  Reset before each opcode
@@ -190,11 +196,86 @@ static uint8_t  gpu_pipe_prev_flags = 0;   /* prev instr set the flags */
 uint64_t gpu_pipe_stall_total = 0;
 uint64_t gpu_pipe_ext_total   = 0;
 
+/* Stall breakdown by cause (test ABI).  Same convention as
+ * gpu_pipe_stall_total: monotonic since the last GPUReset, not cleared
+ * by GPUPipeTimingReset().
+ *
+ *   score = the scoreboard waited for a pending load/div result
+ *           (gpu_reg_ready, R5/R15)
+ *   raw   = ALU result-use interlock (R2: this instruction reads the
+ *           register the previous one wrote)
+ *   port  = write-back port conflict (R4: the register bank is
+ *           dual-ported, so a two-source instruction cannot conceal
+ *           the previous write-back)
+ *   flags = flags interlock (R3: a flag-dependent instruction right
+ *           after a flag-setter)
+ *   issue = instructions issued (the denominator for IPC)
+ *   ticks = ticks the RISC consumed: issue + core stalls + bus stalls
+ *
+ * The split matters for schedule work: a schedule that is
+ * "hazard-free by construction" should show ZERO raw/score stalls, and
+ * any port/flags stall it shows is structural (the port conflict fires
+ * on essentially every back-to-back ALU pair in compiled code, so it
+ * appears in straight-line code too). */
+uint64_t gpu_pipe_stall_score = 0;
+uint64_t gpu_pipe_stall_raw   = 0;
+uint64_t gpu_pipe_stall_port  = 0;
+uint64_t gpu_pipe_stall_flags = 0;
+uint64_t gpu_pipe_stall_extra = 0;   /* MOVEI/indexed issue extras (R16/R6/R7) */
+uint64_t gpu_pipe_issue_total = 0;
+uint64_t gpu_pipe_ticks_total = 0;
+
+/* Per-opcode stall histogram (test ABI): which instruction actually
+ * stalled.  A schedule author needs "which of my instructions is
+ * paying the wait", not just "something paid 40 ticks" -- the
+ * aggregate counters say how much, this says where.  Indexed by the
+ * opcode (0-63). */
+uint64_t gpu_pipe_raw_by_op[64];
+uint64_t gpu_pipe_score_by_op[64];
+
 /* Defined further down with the rest of the decode state; needed here
  * because the pipeline helpers read the current opcode's operand
  * fields. */
 static uint32_t gpu_opcode_first_parameter;
 static uint32_t gpu_opcode_second_parameter;
+
+/* Late write-back of an external load (issue #811).  JTRM Rev 8 p.35:
+ * "No score-board protection applies to writes. Therefore, if two
+ * instructions both write to the same register and the first one
+ * completes after the second, the data will be written out of
+ * sequence"; and p.37 on loads through the external gateway, "the data
+ * is not loaded into the target register, however, until the external
+ * transfer has taken place".  p.136 lists the consequence as TOM/JERRY
+ * bug 13, "Scoreboard failure on successive writes", with this very
+ * example:
+ *
+ *     load  (r3),r2
+ *     moveq 3,r2        ; load data is written into r2 AFTER the moveq
+ *
+ * This core writes load data immediately, so the second write used to
+ * win.  Xenowings swaps its object-list double buffer with
+ * `load (r0),r2 / moveq #0,r2 / ... / store r2,(r4=OLP)`: on silicon the
+ * load lands last and OLP gets the list address; here OLP got 0, the OP
+ * walked the STOP object at $000000 every field and gameplay was black.
+ *
+ * Modeled for the one case that is unambiguous: the instruction
+ * IMMEDIATELY after an external load writes the load's target register
+ * without reading it (a read would stall on the score-board, restoring
+ * program order) and is not itself a load/store (the gateway serializes
+ * those).  A one-tick write certainly completes before an external load
+ * (>= 7 sysclks end-to-end even on an idle bus, see GPU_PIPE_* above).
+ * Later instructions are left alone: how far the window reaches depends
+ * on bus latency, which this core does not track by default.
+ *
+ * gpu_ldx_slot is set by the load body and consumed by the exec loop in
+ * the same iteration; the armed fix-up lives in GPUExec() locals and the
+ * loop always executes the following instruction before returning, so
+ * nothing here outlives a slice or needs serializing. */
+static uint32_t *gpu_ldx_slot = NULL;
+static void GPULoadNoteExternal(uint32_t addr);
+/* Diagnostics (test ABI): late write-backs applied since GPUReset.
+ * Monotonic, not serialized -- same convention as gpu_pipe_stall_total. */
+uint64_t gpu_load_wb_fixups = 0;
 
 /* Per-opcode operand classification, indexed by opcode (gpu_dispatch
  * order).  Bit 0: field 1 (IMM_1) names a register this op READS.
@@ -253,6 +334,8 @@ static void GPUPipeCheckUse(uint32_t index)
    uint64_t ready = gpu_pipe_clock;
    uint32_t wait, extra;
    int wait_is_ext = 0;
+   /* Which interlock fired, for the per-cause stall counters. */
+   int stall_kind = 0;   /* 0 none, 1 scoreboard, 2 RAW, 3 port, 4 flags */
    if (f & 1)
    {
       uint64_t r = gpu_reg_ready[gpu_opcode_first_parameter];
@@ -272,12 +355,18 @@ static void GPUPipeCheckUse(uint32_t index)
       }
    }
    wait = (uint32_t)(ready - gpu_pipe_clock);
+   if (wait)
+      stall_kind = 1;                      /* scoreboard: pending result */
    if (wait < 1 && gpu_pipe_prev_dest != 0xFF)
    {
       if (((f & 1) && gpu_opcode_first_parameter == gpu_pipe_prev_dest)
        || ((f & 2) && gpu_opcode_second_parameter == gpu_pipe_prev_dest))
+      {
          wait = 1;                          /* ALU RAW interlock */
+         stall_kind = 2;
+      }
       else if ((f & 1) && (f & 2))
+      {
          /* Write-back port conflict (JTRM "Register Write-Back"): the
           * register bank is dual-port, so the previous instruction's
           * write-back can only be concealed if this instruction reads
@@ -287,7 +376,9 @@ static void GPUPipeCheckUse(uint32_t index)
           * disjoint-register stream retires at 2.00 ticks, NOP streams
           * at 1.00 -- so this fires on essentially every back-to-back
           * ALU pair in compiled code and roughly halves real IPC. */
-         wait = 1;
+         wait = 1;                          /* write-back port conflict */
+         stall_kind = 3;
+      }
    }
    if (wait < 1 && gpu_pipe_prev_flags)
    {
@@ -295,7 +386,10 @@ static void GPUPipeCheckUse(uint32_t index)
        * flags only for a real condition (cc field != 0 == "T"). */
       if (index == 1 || index == 5
          || ((index == 52 || index == 53) && gpu_opcode_second_parameter != 0))
+      {
          wait = 1;                          /* flags interlock */
+         stall_kind = 4;
+      }
    }
    extra = 0;
    if (index == 38)                          extra = 2;  /* movei: 3 ticks */
@@ -312,11 +406,24 @@ static void GPUPipeCheckUse(uint32_t index)
       else
          gpu_pipe_core_stall += wait;
       gpu_pipe_stall_total += wait;
+      switch (stall_kind)
+      {
+         case 1: gpu_pipe_stall_score += wait;
+                  if (index < 64) gpu_pipe_score_by_op[index] += wait;
+                  break;
+         case 2: gpu_pipe_stall_raw   += wait;
+                  if (index < 64) gpu_pipe_raw_by_op[index] += wait;
+                  break;
+         case 3: gpu_pipe_stall_port  += wait; break;
+         case 4: gpu_pipe_stall_flags += wait; break;
+         default: break;
+      }
    }
    if (extra)
    {
       gpu_pipe_core_stall += extra;
       gpu_pipe_stall_total += extra;
+      gpu_pipe_stall_extra += extra;
    }
 }
 
@@ -394,11 +501,14 @@ static void GPUPipeMemAccess(uint32_t addr, int isLoad)
  * dram_timing immediate self-cost, exactly as before. */
 #define GPU_PIPE_LOAD(addr) \
    do { \
+      VJT_BUS_GPU(addr); \
+      GPULoadNoteExternal(addr); \
       if (vjs.gpuPipelineTiming) GPUPipeMemAccess((addr), 1); \
       else GPU_EXT_ACCESS(addr); \
    } while (0)
 #define GPU_PIPE_STORE(addr) \
    do { \
+      VJT_BUS_GPU(addr); \
       if (vjs.gpuPipelineTiming) GPUPipeMemAccess((addr), 0); \
       else GPU_EXT_ACCESS(addr); \
    } while (0)
@@ -444,13 +554,97 @@ static void GPUPipeMemAccess(uint32_t addr, int isLoad)
 
 void GPUUpdateRegisterBanks(void);
 
-INLINE static void gpu_opcode_add(void);
-INLINE static void gpu_opcode_addc(void);
-INLINE static void gpu_opcode_addq(void);
+/* Hot opcode handlers are inlined into executeOpcode() by force.  They are
+ * declared INLINE, but at -O3 the compiler declined for 32 of them (the
+ * dispatcher is large), and a sampling profile of a GPU-bound frame showed
+ * every load/store, movei, add/sub and shift as its own call: a call, a
+ * return and a reload of the operand globals per emulated instruction.
+ * Only the small, non-recursive handlers are forced: jump/jr run their
+ * delay slot through executeOpcode() itself, and div/mmult/normi/pack are
+ * large and rare.  Perf pass 2026-11, measured with test/tools/ir_ab.sh. */
+#if defined(__GNUC__)
+#define GPU_OP_HOT __attribute__((always_inline)) INLINE static
+#elif defined(_MSC_VER)
+#define GPU_OP_HOT __forceinline static
+#else
+#define GPU_OP_HOT INLINE static
+#endif
+
+/* The 64 RISC opcodes in encoding order (index = opcode >> 10): one list, used
+ * for both dispatch tables below so they cannot drift apart. */
+#define GPU_OPCODE_LIST(X) \
+   X(add) \
+   X(addc) \
+   X(addq) \
+   X(addqt) \
+   X(sub) \
+   X(subc) \
+   X(subq) \
+   X(subqt) \
+   X(neg) \
+   X(and) \
+   X(or) \
+   X(xor) \
+   X(not) \
+   X(btst) \
+   X(bset) \
+   X(bclr) \
+   X(mult) \
+   X(imult) \
+   X(imultn) \
+   X(resmac) \
+   X(imacn) \
+   X(div) \
+   X(abs) \
+   X(sh) \
+   X(shlq) \
+   X(shrq) \
+   X(sha) \
+   X(sharq) \
+   X(ror) \
+   X(rorq) \
+   X(cmp) \
+   X(cmpq) \
+   X(sat8) \
+   X(sat16) \
+   X(move) \
+   X(moveq) \
+   X(moveta) \
+   X(movefa) \
+   X(movei) \
+   X(loadb) \
+   X(loadw) \
+   X(load) \
+   X(loadp) \
+   X(load_r14_indexed) \
+   X(load_r15_indexed) \
+   X(storeb) \
+   X(storew) \
+   X(store) \
+   X(storep) \
+   X(store_r14_indexed) \
+   X(store_r15_indexed) \
+   X(move_pc) \
+   X(jump) \
+   X(jr) \
+   X(mmult) \
+   X(mtoi) \
+   X(normi) \
+   X(nop) \
+   X(load_r14_ri) \
+   X(load_r15_ri) \
+   X(store_r14_ri) \
+   X(store_r15_ri) \
+   X(sat24) \
+   X(pack)
+
+GPU_OP_HOT void gpu_opcode_add(void);
+GPU_OP_HOT void gpu_opcode_addc(void);
+GPU_OP_HOT void gpu_opcode_addq(void);
 INLINE static void gpu_opcode_addqt(void);
-INLINE static void gpu_opcode_sub(void);
-INLINE static void gpu_opcode_subc(void);
-INLINE static void gpu_opcode_subq(void);
+GPU_OP_HOT void gpu_opcode_sub(void);
+GPU_OP_HOT void gpu_opcode_subc(void);
+GPU_OP_HOT void gpu_opcode_subq(void);
 INLINE static void gpu_opcode_subqt(void);
 INLINE static void gpu_opcode_neg(void);
 INLINE static void gpu_opcode_and(void);
@@ -461,40 +655,40 @@ INLINE static void gpu_opcode_btst(void);
 INLINE static void gpu_opcode_bset(void);
 INLINE static void gpu_opcode_bclr(void);
 INLINE static void gpu_opcode_mult(void);
-INLINE static void gpu_opcode_imult(void);
-INLINE static void gpu_opcode_imultn(void);
+GPU_OP_HOT void gpu_opcode_imult(void);
+GPU_OP_HOT void gpu_opcode_imultn(void);
 INLINE static void gpu_opcode_resmac(void);
 INLINE static void gpu_opcode_imacn(void);
 INLINE static void gpu_opcode_div(void);
-INLINE static void gpu_opcode_abs(void);
-INLINE static void gpu_opcode_sh(void);
+GPU_OP_HOT void gpu_opcode_abs(void);
+GPU_OP_HOT void gpu_opcode_sh(void);
 INLINE static void gpu_opcode_shlq(void);
-INLINE static void gpu_opcode_shrq(void);
-INLINE static void gpu_opcode_sha(void);
-INLINE static void gpu_opcode_sharq(void);
+GPU_OP_HOT void gpu_opcode_shrq(void);
+GPU_OP_HOT void gpu_opcode_sha(void);
+GPU_OP_HOT void gpu_opcode_sharq(void);
 INLINE static void gpu_opcode_ror(void);
-INLINE static void gpu_opcode_rorq(void);
+GPU_OP_HOT void gpu_opcode_rorq(void);
 INLINE static void gpu_opcode_cmp(void);
-INLINE static void gpu_opcode_cmpq(void);
+GPU_OP_HOT void gpu_opcode_cmpq(void);
 INLINE static void gpu_opcode_sat8(void);
 INLINE static void gpu_opcode_sat16(void);
 INLINE static void gpu_opcode_move(void);
 INLINE static void gpu_opcode_moveq(void);
 INLINE static void gpu_opcode_moveta(void);
 INLINE static void gpu_opcode_movefa(void);
-INLINE static void gpu_opcode_movei(void);
-INLINE static void gpu_opcode_loadb(void);
-INLINE static void gpu_opcode_loadw(void);
-INLINE static void gpu_opcode_load(void);
-INLINE static void gpu_opcode_loadp(void);
-INLINE static void gpu_opcode_load_r14_indexed(void);
-INLINE static void gpu_opcode_load_r15_indexed(void);
-INLINE static void gpu_opcode_storeb(void);
-INLINE static void gpu_opcode_storew(void);
-INLINE static void gpu_opcode_store(void);
-INLINE static void gpu_opcode_storep(void);
-INLINE static void gpu_opcode_store_r14_indexed(void);
-INLINE static void gpu_opcode_store_r15_indexed(void);
+GPU_OP_HOT void gpu_opcode_movei(void);
+GPU_OP_HOT void gpu_opcode_loadb(void);
+GPU_OP_HOT void gpu_opcode_loadw(void);
+GPU_OP_HOT void gpu_opcode_load(void);
+GPU_OP_HOT void gpu_opcode_loadp(void);
+GPU_OP_HOT void gpu_opcode_load_r14_indexed(void);
+GPU_OP_HOT void gpu_opcode_load_r15_indexed(void);
+GPU_OP_HOT void gpu_opcode_storeb(void);
+GPU_OP_HOT void gpu_opcode_storew(void);
+GPU_OP_HOT void gpu_opcode_store(void);
+GPU_OP_HOT void gpu_opcode_storep(void);
+GPU_OP_HOT void gpu_opcode_store_r14_indexed(void);
+GPU_OP_HOT void gpu_opcode_store_r15_indexed(void);
 INLINE static void gpu_opcode_move_pc(void);
 INLINE static void gpu_opcode_jump(void);
 INLINE static void gpu_opcode_jr(void);
@@ -502,10 +696,10 @@ INLINE static void gpu_opcode_mmult(void);
 INLINE static void gpu_opcode_mtoi(void);
 INLINE static void gpu_opcode_normi(void);
 INLINE static void gpu_opcode_nop(void);
-INLINE static void gpu_opcode_load_r14_ri(void);
-INLINE static void gpu_opcode_load_r15_ri(void);
-INLINE static void gpu_opcode_store_r14_ri(void);
-INLINE static void gpu_opcode_store_r15_ri(void);
+GPU_OP_HOT void gpu_opcode_load_r14_ri(void);
+GPU_OP_HOT void gpu_opcode_load_r15_ri(void);
+GPU_OP_HOT void gpu_opcode_store_r14_ri(void);
+GPU_OP_HOT void gpu_opcode_store_r15_ri(void);
 INLINE static void gpu_opcode_sat24(void);
 INLINE static void gpu_opcode_pack(void);
 
@@ -549,6 +743,52 @@ uint32_t gpu_reg_bank_1[32];
 static uint32_t * gpu_reg;
 static uint32_t * gpu_alternate_reg;
 
+/* Issue #811 helpers -- see the comment at gpu_ldx_slot.  The local
+ * window is the same one GPUPipeMemAccess() treats as the GPU's own
+ * bus; everything else goes through the external gateway. */
+static void GPULoadNoteExternal(uint32_t addr)
+{
+   addr &= 0xFFFFFF;
+   if (addr < 0xF02000 || addr > 0xF03FFF)
+      gpu_ldx_slot = &gpu_reg[gpu_opcode_second_parameter];
+}
+
+/* Called right after an external load executed (gpu_ldx_slot set).
+ * Decodes the instruction at gpu_pc -- the next one to execute -- and
+ * returns the load's register slot if that instruction will overwrite
+ * it ahead of the load data, else NULL.  Only peeks GPU local RAM, so
+ * the fetch has no bus side effects. */
+static uint32_t *GPULoadOverwritePeek(uint32_t *val, uint32_t *pc)
+{
+   uint32_t off, n, p1, p2;
+   uint16_t op;
+   uint8_t f;
+
+   if (gpu_pc < GPU_WORK_RAM_BASE || gpu_pc >= GPU_WORK_RAM_BASE + 0x1000 - 1)
+      return NULL;
+   off = gpu_pc - GPU_WORK_RAM_BASE;
+   op  = ((uint16_t)gpu_ram_8[off] << 8) | (uint16_t)gpu_ram_8[off + 1];
+   n   = op >> 10;
+   p1  = (op >> 5) & 0x1F;
+   p2  = op & 0x1F;
+   f   = gpu_pipe_flags[n];
+   /* Must write field 2 without reading it (bit 2 set, bit 1 clear)... */
+   if ((f & 6) != 4)
+      return NULL;
+   /* ...without reading it through field 1 either... */
+   if ((f & 1) && p1 == p2)
+      return NULL;
+   /* ...and must not be a load/store (39-50, 58-61): those wait for the
+    * external gateway, so they complete after the pending load. */
+   if ((n >= 39 && n <= 50) || (n >= 58 && n <= 61))
+      return NULL;
+   if (&gpu_reg[p2] != gpu_ldx_slot)
+      return NULL;
+   *val = *gpu_ldx_slot;
+   *pc  = gpu_pc;
+   return gpu_ldx_slot;
+}
+
 static uint32_t gpu_instruction;
 static uint32_t gpu_opcode_first_parameter;
 static uint32_t gpu_opcode_second_parameter;
@@ -556,19 +796,47 @@ static uint32_t gpu_opcode_second_parameter;
 /* Branch delay-slot IRQ hazard state.  gpu_opcode_jump/jr execute their
  * delay-slot instruction inline and then apply the branch target to gpu_pc.
  * If the delay-slot instruction's side effects dispatch a GPU interrupt
- * synchronously -- the canonical case is the CD BIOS / game streaming-ISR
- * epilogue `JUMP T,(Rret)` with `STORE Rflags,(G_FLAGS)` in the delay slot,
- * where the store clears IMASK while a FIFO interrupt is already latched --
- * then GPUHandleIRQs must push the BRANCH TARGET as the return address
+ * synchronously (a GPU interrupt raised by a store in the slot, e.g. a
+ * G_CTRL GPUINT0 self-interrupt while IMASK is already clear), then
+ * GPUHandleIRQs must push the BRANCH TARGET as the return address
  * (the delay slot has completed; the next instruction is the target), and
  * the jump must NOT overwrite gpu_pc afterwards, or the vector jump is
  * clobbered: IMASK stays set forever, no interrupt is ever delivered again,
  * and CD transfers wedge (video_stall / cd_seek_wedge with G_FLAGS IMASK
  * stuck).  Transient within a single opcode's execution -- never live at a
- * savestate boundary, so deliberately not serialized. */
+ * savestate boundary, so deliberately not serialized.
+ *
+ * The canonical CD BIOS / game streaming-ISR epilogue -- `JUMP T,(Rret)`
+ * with an IMASK-clearing `STORE Rflags,(G_FLAGS)` in the delay slot while
+ * a FIFO interrupt is already latched -- used to be the main client of
+ * this.  Since #865 it no longer dispatches inside the slot: the store's
+ * interrupt re-check waits for the store to retire, which jump/jr reach
+ * only AFTER applying the branch target, and that dispatch pushes the same
+ * target-2 return address through the ordinary path. */
 static uint32_t gpu_ds_branch_target;
 static uint8_t  gpu_in_delay_slot;
 static uint8_t  gpu_ds_irq_dispatched;
+
+/* Instruction slots a GPU-issued G_FLAGS store waits out before it
+ * retires: the slot holding the store itself, plus the one instruction
+ * already past Read Operands behind it in the pipeline (JTRM v8 p.59).
+ * While the delay is outstanding the register-bank switch the store
+ * selects has not happened yet -- gpu_reg / gpu_alternate_reg still point
+ * at the bank that was live when the store issued, so EVERY register
+ * operand of the instruction behind it uses the pre-store bank -- and an
+ * IMASK the store cleared is not yet clear for interrupt recognition
+ * (gpuFlagsIRQPending).  The switch is committed (GPUUpdateRegisterBanks)
+ * when the delay reaches zero, before a taken jump/jr's delay slot, or by
+ * an interrupt.  The GPU port of the DSP's D_FLAGS model (#853, #865);
+ * see the G_FLAGS case in GPUWriteLong for the citations. */
+#define GPU_FLAGS_RETIRE_DELAY 2
+static uint32_t gpuFlagsRetireDelay = 0;
+/* A GPU-issued G_FLAGS store cleared IMASK and interrupt recognition has
+ * not re-opened yet.  The GPU's analog of the DSP's IMASKCleared: the
+ * G_FLAGS store used to call GPUHandleIRQs itself, and now the retire
+ * point does instead (GPUExec's countdown, or a taken jump/jr after its
+ * redirect). */
+static uint8_t  gpuFlagsIRQPending = 0;
 
 /* 68K -> GPU-local-RAM communication sync.
  *
@@ -649,6 +917,85 @@ static uint32_t gpu_releaseTimeSlice_flag = 0;
  * under deterministic slice budgets (the Super Burnout false positive,
  * issue #378 pilot).  Wraparound is fine: consumers compare deltas. */
 uint32_t gpu_exec_opcode_count = 0;
+
+#ifdef VJ_TRACE
+/* GPU busy-time census (timing campaign S0, docs/timing-campaign-plan.md).
+ *
+ * Test ABI only: compiled under VJ_TRACE, which the Makefile defines
+ * exactly when TEST_EXPORTS=1, so shipped objects contain none of this
+ * (no symbols, no branch in GPUExec).  Never serialised.
+ *
+ * The GPU is budget-saturated in every configuration -- it never idles,
+ * it spins -- so opcode counts cannot say how much of a field the GPU was
+ * actually WORKING.  This splits the cycles deducted from the slice budget
+ * (opcode cycles + bus stall + pipeline stall, after the RISC-clock-scale
+ * conversion, i.e. exactly what `cycles -=` consumes) into:
+ *   - spin cycles: instruction start PC inside one of up to
+ *     GPU_BUSY_MAX_WINDOWS caller-supplied [lo,hi) windows (the probe
+ *     fills the table via dlsym; no game address lives in src/);
+ *   - work cycles: everything else.
+ * Cycles consumed in bulk by the idle-loop fast-forward are credited to
+ * the window that holds the loop head (a skipped loop is a spin loop by
+ * construction), so the totals are identical with the fast-forward on
+ * or off.
+ *
+ * Disarmed cost: GPUExec caches gpu_busy_armed in a local at slice entry
+ * (same shape as gdbArmedSlice) -- one never-taken branch per instruction.
+ * Arm with gpu_busy_arm(1); windows are set with gpu_busy_set_window(). */
+#define GPU_BUSY_MAX_WINDOWS 8
+int      gpu_busy_armed = 0;
+uint32_t gpu_busy_nwin = 0;
+uint32_t gpu_busy_win_lo[GPU_BUSY_MAX_WINDOWS];
+uint32_t gpu_busy_win_hi[GPU_BUSY_MAX_WINDOWS];
+uint64_t gpu_busy_win_cycles[GPU_BUSY_MAX_WINDOWS];
+uint64_t gpu_busy_work_cycles = 0;
+uint64_t gpu_busy_work_ops = 0;
+uint64_t gpu_busy_total_cycles = 0;
+
+void gpu_busy_set_window(uint32_t i, uint32_t lo, uint32_t hi)
+{
+	if (i >= GPU_BUSY_MAX_WINDOWS)
+		return;
+	gpu_busy_win_lo[i] = lo;
+	gpu_busy_win_hi[i] = hi;
+	gpu_busy_win_cycles[i] = 0;
+	if (i + 1 > gpu_busy_nwin)
+		gpu_busy_nwin = i + 1;
+}
+
+void gpu_busy_arm(int on)
+{
+	gpu_busy_armed = on ? 1 : 0;
+}
+
+void gpu_busy_reset(void)
+{
+	uint32_t i;
+	for (i = 0; i < GPU_BUSY_MAX_WINDOWS; i++)
+		gpu_busy_win_cycles[i] = 0;
+	gpu_busy_work_cycles = 0;
+	gpu_busy_work_ops = 0;
+	gpu_busy_total_cycles = 0;
+}
+
+/* `ops` is the instruction count the cycles stand for (1 per executed
+ * instruction; n*opcost for a fast-forwarded stretch). */
+static void gpu_busy_account(uint32_t pc, uint32_t cyc, uint32_t ops)
+{
+	uint32_t i;
+	gpu_busy_total_cycles += cyc;
+	for (i = 0; i < gpu_busy_nwin; i++)
+	{
+		if (pc >= gpu_busy_win_lo[i] && pc < gpu_busy_win_hi[i])
+		{
+			gpu_busy_win_cycles[i] += cyc;
+			return;
+		}
+	}
+	gpu_busy_work_cycles += cyc;
+	gpu_busy_work_ops += ops;
+}
+#endif /* VJ_TRACE */
 
 /* Timeslice bookkeeping for GPU-raised 68K interrupts (CPUINT).
  *
@@ -1010,13 +1357,67 @@ void GPUWriteLong(uint32_t offset, uint32_t data, uint32_t who/*=UNKNOWN*/)
                gpu_flag_z = gpu_flags & ZERO_FLAG;
                gpu_flag_c = (gpu_flags & CARRY_FLAG) >> 1;
                gpu_flag_n = (gpu_flags & NEGA_FLAG) >> 2;
-               GPUUpdateRegisterBanks();
                gpu_control &= ~((gpu_flags & CINT04FLAGS) >> 3);	// Interrupt latch clear bits
-               //Writing here is only an interrupt enable--this approach is just plain wrong!
-               //			GPUHandleIRQs();
-               //This, however, is A-OK! ;-)
-               if (IMASKCleared)						// If IMASK was cleared,
-                  GPUHandleIRQs();					// see if any other interrupts need servicing!
+               /* A G_FLAGS store issued by the GPU itself does not retire
+                * until the instruction behind it is already past Read
+                * Operands.  JTRM v8 p.59: "writing a value to the flag
+                * bits and making use of those flag bits in the following
+                * instruction will not work properly due to pipe-lining
+                * effects" -- at least one other instruction must lie
+                * between (Software Reference v2.4 p.46 says two, four for
+                * an indexed STORE; Hardware Bugs & Warnings p.3 #11 says
+                * two NOPs after a STORE to G_FLAGS or D_FLAGS, naming the
+                * register bank explicitly).  So the instruction already in
+                * flight behind the store still runs with the OLD flags:
+                *
+                *  - Its register operands, sources AND destination, are in
+                *    the PRE-store bank.  The REGPAGE / IMASK bank switch is
+                *    deferred here and committed by GPUExec once the delay
+                *    runs out (GPUFlagsRetire), so nothing per-operand is
+                *    needed.
+                *
+                *  - An IMASK this store cleared is not really clear until
+                *    the store retires, so that same slot still runs masked
+                *    and cannot be preempted.  The interrupt re-check this
+                *    case used to make inside the store moves to the retire
+                *    point (gpuFlagsIRQPending), and GPUHandleIRQs holds
+                *    off while it is outstanding.
+                *
+                * A taken jump/jr commits the bank switch before its inline
+                * delay slot and re-checks interrupts only after applying
+                * the branch target.  JTRM v8 p.39 is explicit here, unlike
+                * the DSP derivation (#853): "Jump instructions are always
+                * atomic with the instruction which succeeds them", and of
+                * the example ISR epilogue `jump (r28); store r29,(r30)`
+                * (the G_FLAGS restore in the delay slot) "Interrupts are
+                * re-enabled on the instruction after the jump".
+                *
+                * WINDOW LENGTH: the store plus ONE instruction
+                * (GPU_FLAGS_RETIRE_DELAY = 2), i.e. v8's "at least one
+                * other instruction", the same length the DSP model uses
+                * (d220aa2, #853).  The stricter SWR/HBW counts are read as
+                * programmer margins; the indexed-STORE extra latency is
+                * not modelled.  See docs/jtrm-errata.md B10.
+                *
+                * Host (68K/DSP/blitter) writes are not in the GPU pipeline
+                * and switch the bank at once.  OR, not assign, for the
+                * re-check: a host write must not drop the interrupt a
+                * still-pending GPU store owes. */
+               if (who == GPU)
+               {
+                  gpuFlagsRetireDelay = GPU_FLAGS_RETIRE_DELAY;
+                  if (IMASKCleared)
+                     gpuFlagsIRQPending = 1;
+               }
+               else
+               {
+                  IMASKCleared = IMASKCleared || gpuFlagsIRQPending;
+                  gpuFlagsRetireDelay = 0;
+                  gpuFlagsIRQPending  = 0;
+                  GPUUpdateRegisterBanks();
+                  if (IMASKCleared)					// If IMASK was cleared,
+                     GPUHandleIRQs();				// see if any other interrupts need servicing!
+               }
                break;
             }
          case 0x04:
@@ -1024,7 +1425,7 @@ void GPUWriteLong(uint32_t offset, uint32_t data, uint32_t who/*=UNKNOWN*/)
             break;
          case 0x08:
             // This can only point to long aligned addresses
-            gpu_pointer_to_matrix = data & 0xFFFFFFFC;
+            gpu_pointer_to_matrix = 0xF03000 | (data & 0xFFC);
             break;
          case 0x0C:
             gpu_data_organization = data;
@@ -1183,6 +1584,17 @@ void GPUHandleIRQs(void)
    if (gpu_flags & IMASK)
       return;
 
+   /* IMASK reads clear the moment a GPU-issued G_FLAGS store is decoded,
+    * but the store has not retired yet: the instruction behind it is
+    * already in flight and still runs masked (see the G_FLAGS case in
+    * GPUWriteLong).  Leave any latch standing in gpu_control; the retire
+    * point (GPUFlagsRetire) re-checks, at most one instruction later.
+    * This also covers GPUSetIRQLine arriving from an event callback while
+    * a window straddles a slice boundary, and the slice-entry call in
+    * GPUExec. */
+   if (gpuFlagsRetireDelay && gpuFlagsIRQPending)
+      return;
+
    // Get the interrupt latch & enable bits
    bits = (gpu_control >> 6) & 0x1F;
    mask = (gpu_flags >> 4) & 0x1F;
@@ -1206,6 +1618,12 @@ void GPUHandleIRQs(void)
 
    // set the interrupt flag
    gpu_flags |= IMASK;
+   /* Taking an interrupt flushes the pipeline, so an un-retired G_FLAGS
+    * store from before the vector fetch has no in-flight successor left to
+    * shadow -- retire it rather than let it reach into the handler.  Its
+    * owed re-check is this dispatch. */
+   gpuFlagsRetireDelay = 0;
+   gpuFlagsIRQPending  = 0;
    GPUUpdateRegisterBanks();
 
    /* Bank switch: the pipeline model's pending-load tracking is
@@ -1227,8 +1645,9 @@ void GPUHandleIRQs(void)
    gpu_reg[31] -= 4;
    if (gpu_in_delay_slot)
    {
-      /* Dispatch triggered by the delay-slot instruction itself (e.g. an
-       * IMASK-clearing G_FLAGS store in an ISR epilogue's delay slot).
+      /* Dispatch triggered by the delay-slot instruction itself (e.g. a
+       * G_CTRL GPUINT0 self-interrupt; an IMASK-clearing G_FLAGS store in
+       * the slot defers its re-check past the redirect instead, #865).
        * The delay slot has already executed, so the interrupted-code
        * address is the pending BRANCH TARGET, not gpu_pc (which still
        * points just past the delay slot).  Flag the in-flight jump opcode
@@ -1243,6 +1662,22 @@ void GPUHandleIRQs(void)
    // jump  (r30)					; jump to ISR
    // nop
    gpu_pc = gpu_reg[30] = GPU_WORK_RAM_BASE + (which * 0x10);
+}
+
+/* Retire a GPU-issued G_FLAGS store (see the G_FLAGS case in
+ * GPUWriteLong): commit the register-bank switch it selected and, if it
+ * cleared IMASK, re-open interrupt recognition with the check the store
+ * used to make itself.  Off the hot path -- reached only from GPUExec's
+ * countdown and a taken jump/jr while a window or its re-check is owed. */
+static void GPUFlagsRetire(void)
+{
+   gpuFlagsRetireDelay = 0;
+   GPUUpdateRegisterBanks();
+   if (gpuFlagsIRQPending)
+   {
+      gpuFlagsIRQPending = 0;
+      GPUHandleIRQs();
+   }
 }
 
 void GPUSetIRQLine(int irqline, int state)
@@ -1311,6 +1746,23 @@ void GPUReset(void)
    /* Machine reset is the diagnostics' epoch (see their declaration). */
    gpu_pipe_stall_total = 0;
    gpu_pipe_ext_total   = 0;
+   gpu_pipe_stall_score = 0;
+   gpu_pipe_stall_raw   = 0;
+   gpu_pipe_stall_port  = 0;
+   gpu_pipe_stall_flags = 0;
+   gpu_pipe_stall_extra = 0;
+   gpu_pipe_issue_total = 0;
+   gpu_pipe_ticks_total = 0;
+   {
+      unsigned k;
+      for (k = 0; k < 64; k++)
+      {
+         gpu_pipe_raw_by_op[k]   = 0;
+         gpu_pipe_score_by_op[k] = 0;
+      }
+   }
+   gpu_load_wb_fixups   = 0;
+   gpu_ldx_slot         = NULL;
 
    // GPU registers (directly visible)
    gpu_flags			  = 0x00000000;
@@ -1334,6 +1786,8 @@ void GPUReset(void)
    gpu_ds_branch_target  = 0x00000000;
    gpu_in_delay_slot     = 0;
    gpu_ds_irq_dispatched = 0;
+   gpuFlagsRetireDelay   = 0;
+   gpuFlagsIRQPending    = 0;
 
    /* Scheduler-slice sync state.  Like the delay-slot hazard flags above this
     * is transient inside one JaguarExecuteNew() slice and is never live at a
@@ -1410,15 +1864,16 @@ int32_t GPUSliceRemaining(void)
 }
 
 /* Advance the GPU to the 68000's position inside the current slice.  Called
- * once per completed 68000 write access into GPU local RAM (see
- * m68k_write_memory_* in jaguar.c).
+ * once per 68000 write access into GPU local RAM, BEFORE the write lands (see
+ * M68KGPURAMSync in jaguar.c for why not after -- Myst, issue #756).
  *
- * It has to be the *whole* 68000 access, not each bus half: a 68000 MOVE.L
- * reaches TOM as two word writes, and running the GPU between them let it
- * sample a half-written mailbox -- Pitfall's poll loop read $00F00000 and
+ * It has to be once for the *whole* 68000 access, not each bus half: a 68000
+ * MOVE.L reaches TOM as two word writes, and running the GPU between them let
+ * it sample a half-written mailbox -- Pitfall's poll loop read $00F00000 and
  * jumped into the TOM register file during boot.  Our 68000 core executes an
  * instruction atomically, so the closest available approximation to real
- * concurrency is to advance the GPU only once the access is complete. */
+ * concurrency is to advance the GPU once, ahead of the access, and never
+ * between its halves. */
 void GPUSyncToM68K(void)
 {
    int32_t target, run;
@@ -1485,21 +1940,27 @@ void GPUSyncToM68K(void)
  *     entry, so a probe never spans two calls.
  *
  * (2) No GPU interrupt can be dispatched mid-call for an admitted
- *     body.  STRONGER than the DSP case: GPUExec's only dispatch is
- *     the GPUHandleIRQs() call at slice ENTRY, before the exec loop --
- *     there is no in-loop IMASKCleared re-check because the GPU has no
- *     D_FLAGS retire-delay analog; a G_FLAGS write that clears IMASK
- *     dispatches synchronously INSIDE GPUWriteLong (case 0x00), which
- *     only a store can reach, and the whitelist admits no store.
- *     GPUSetIRQLine's other callers (tom.c timers, op.c, cdrom.c) all
- *     run from event callbacks, i.e. between slices per (1).  So the
- *     probe needs no IMASKCleared/retire-delay reset check at all.
+ *     body.  GPUExec's dispatches are the GPUHandleIRQs() call at slice
+ *     ENTRY, before the exec loop, and the re-check a GPU-issued G_FLAGS
+ *     store owes at its retire point (GPUFlagsRetire, #865: GPUExec's
+ *     countdown or a taken jump/jr's redirect).  Only a store to G_FLAGS
+ *     (or a G_CTRL write, which raises GPUINT0 from a delay slot) opens
+ *     such a window; the only stores admitted (see STORES below) are
+ *     long stores whose EA the S2 check proves lies in GPU local RAM,
+ *     where GPUWriteLong is a plain SET32 with no side effect, and the
+ *     taken `jr` that enters the probe has already retired any window
+ *     open ahead of it (gpuFlagsRetireDelay == gpuFlagsIRQPending == 0
+ *     on return from gpu_opcode_jr).  GPUSetIRQLine's other callers
+ *     (tom.c timers, op.c, cdrom.c) all run from event callbacks, i.e.
+ *     between slices per (1).  So the probe needs no retire-delay reset
+ *     check at all.
  *
  * (3) The register banks cannot move.  gpu_reg / gpu_alternate_reg are
- *     repointed only by GPUUpdateRegisterBanks(), reachable from a
- *     G_FLAGS write (a store -- excluded) or from GPUHandleIRQs
- *     (excluded by (2)).  The probe still records and re-checks the
- *     bank pointer, same belt-and-braces as the DSP.
+ *     repointed only by GPUUpdateRegisterBanks(), reachable from a host
+ *     G_FLAGS write (not inside GPUExec), from retiring a GPU-issued
+ *     G_FLAGS store (no G_FLAGS store is admitted, see (2)) or from
+ *     GPUHandleIRQs (excluded by (2)).  The probe still records and
+ *     re-checks the bank pointer, same belt-and-braces as the DSP.
  *
  * (4) GPU-side reads of the admitted EA classes are pure.  GPU local
  *     RAM ($F03000-$F03FFF, 4K -- not the DSP's 8K) is served straight
@@ -1549,10 +2010,53 @@ void GPUSyncToM68K(void)
  *     range and mask only in that branch, so the admission check here
  *     classifies the raw EA exactly as the opcode will.
  *
- *   - Delay-slot IRQ hazard (gpu_ds_irq_dispatched): an admitted body
- *     contains no store, so its delay slot cannot dispatch an
- *     interrupt and the probe can never be reached with gpu_pc
+ *   - Delay-slot IRQ hazard (gpu_ds_irq_dispatched): the only stores an
+ *     admitted body may contain are local-RAM long stores (STORES
+ *     below), which cannot raise an interrupt, so its delay slot cannot
+ *     dispatch one and the probe can never be reached with gpu_pc
  *     pointing at a vector from its own loop's delay slot.
+ *
+ *   - STORES (perf(gpu), issue #952).  Doom's frame-wait loop
+ *     (`store r1,(r7) ; movei #$F03048,r2 ; load (r2),r1 ; or r1,r1 ;
+ *     jr Z`) stores to a GPU-local flag on every pass, and a blanket
+ *     "no stores" rule kept the skip from ever firing on it.  A store
+ *     is admitted when ALL of the following hold, each one tested
+ *     where noted:
+ *       a. every register the store reads (address base, index, value)
+ *          has per-iteration delta zero at the three head snapshots
+ *          and is not a counter -- the generic rule in
+ *          gpu_idle_check_body, which also forbids a counter feeding a
+ *          store.  With the flags and the memory the body reads
+ *          unchanged (c), the iteration is a pure function of a fixed
+ *          head state, so the address AND the value stored are the
+ *          same on every iteration.  (A register the body rewrites,
+ *          such as the polled-flag register above, is fine: what
+ *          matters is that its value at the head is the same on every
+ *          pass, not that no instruction writes it.)
+ *       b. the EA is long-aligned and inside GPU local RAM
+ *          $F03000-$F03FFC (JTRM v8 p.36: "F03000 - F03FFF local RAM";
+ *          registers sit at $F02000-$F021FF, the blitter at
+ *          $F02200).  That is the branch in which every GPU store
+ *          opcode reaches GPUWriteLong's plain SET32 of gpu_ram_8: no
+ *          G_FLAGS / G_CTRL / G_DIVCTRL decode, no external bus, no
+ *          bus-arbiter charge, no blitter/OP/DSP/TOM register.
+ *          Alignment makes the written bytes exactly [ea, ea+3]
+ *          independent of GPU_CORRECT_ALIGNMENT*.  storeb / storew
+ *          (their local path writes a zero-extended long at an
+ *          unmasked address) and storep (two longs) are not admitted.
+ *       c. the written long is not a long any load in the body reads
+ *          (no aliasing with the polled word or any table), and does
+ *          not overlap [head, jr+3], the code that is being skipped.
+ *     Skipping then needs NO store of its own: the probe's S0->S1 and
+ *     S1->S2 iterations were interpreted, so the (identical) store has
+ *     already landed twice, and nothing can write that long again
+ *     before the next iteration that runs normally (the n-skipped
+ *     iterations would rewrite the same bytes with the same value; see
+ *     (1) for why no other agent runs inside this call).  Cycle and
+ *     opcode accounting need no change: the store is a local-RAM
+ *     access, costs gpu_opcode_cycles[] and nothing else (the idle
+ *     skip is off whenever busArbiter or pipeline timing is on), and
+ *     the per-iteration cost is MEASURED, not recomputed.
  *
  * Extrapolation, exit and savestate behavior are the DSP's: n =
  * (cycles / cost) - 1 iterations are applied as reg += n*delta,
@@ -1563,12 +2067,18 @@ void GPUSyncToM68K(void)
  * slice, so savestates are untouched.
  */
 
-/* Longest body accepted, in 16-bit words (jr offset range [-8,-1]).
- * Belt-and-braces only: the caller's `pcThis - gpu_pc <= 14` filter
- * already caps [head, jr) at 7 words, so this bound never binds. */
-#define GPU_IDLE_MAX_BODY	8
-/* Body instruction slots: <= 7 before the jr, plus the delay slot. */
-#define GPU_IDLE_MAX_INSN	10
+/* Farthest back a taken jr can land, in bytes.  gpu_opcode_jr adds a
+ * 5-bit signed WORD offset (-16..+15) to the address just past the jr,
+ * so the head is at most 32 - 2 = 30 bytes before the jr.  This is the
+ * architectural reach, not a tuning knob: it used to be 14 (7 words),
+ * which cut off Doom's frame-wait loop (movei/moveq/store/movei/load/
+ * or/jr, 20 bytes) before the probe ever saw it (#952). */
+#define GPU_IDLE_MAX_JR_REACH	30
+/* Longest body accepted, in 16-bit words: [head, jr) spans at most
+ * GPU_IDLE_MAX_JR_REACH / 2 = 15 words, each at least one instruction. */
+#define GPU_IDLE_MAX_BODY	15
+/* Body instruction slots: <= 15 before the jr, plus the delay slot. */
+#define GPU_IDLE_MAX_INSN	16
 /* Per-slice reject memo: without it a loop that fails the fixed-point
  * test would be re-probed every three iterations for the whole slice. */
 #define GPU_IDLE_MEMO		16
@@ -1603,6 +2113,7 @@ static uint32_t *idleProbeBank;			/* gpu_reg at S0 -- see theorem (3) */
 static int32_t   idleProbeCyc0, idleProbeCyc1;
 static uint32_t  idleProbeOpc0, idleProbeOpc1;
 static uint32_t  idleProbeS0[64], idleProbeS1[64];
+static uint64_t  idleProbeLdxFix;		/* gpu_load_wb_fixups at S0 */
 static uint8_t   idleProbeFz0, idleProbeFn0, idleProbeFc0;
 static uint8_t   idleProbeFz1, idleProbeFn1, idleProbeFc1;
 
@@ -1624,7 +2135,7 @@ static int       idleMemoNext;
  * admitted, 32 differs and stays out), 42 (GPU loadp reads AND writes
  * gpu_hidata, which the snapshot does not model -- rejected, where the
  * DSP's 42 was sat32s rejected for reading the accumulator), 48 (GPU
- * storep -- a store, out like every store) and 62/63 (GPU sat24/pack
+ * storep -- two longs, stays out) and 62/63 (GPU sat24/pack
  * -- pure, but left out to keep the whitelist to opcodes wait loops
  * actually use, same policy as the DSP's mirror/move_pc).  Both
  * branches (52/53) are deliberately absent: excluding every
@@ -1647,8 +2158,11 @@ static int gpu_idle_op_admitted(uint32_t idx)
 	case 38:								/* movei */
 	case 39: case 40: case 41:				/* loadb loadw load */
 	case 43: case 44:						/* load_r14/15_indexed */
+	case 47:								/* store (long) */
+	case 49: case 50:						/* store_r14/15_indexed */
 	case 57:								/* nop */
 	case 58: case 59:						/* load_r14/15_ri */
+	case 60: case 61:						/* store_r14/15_ri */
 		return 1;
 	default:
 		return 0;
@@ -1721,6 +2235,28 @@ static int gpu_idle_operands(uint32_t idx, uint32_t p1, uint32_t p2,
 		src[(*nsrc)++] = cur + 15;
 		src[(*nsrc)++] = cur + (int)p1;
 		*dst = cur + (int)p2;
+		return 1;
+	case 47:								/* store RN,(RM) -- no register dest */
+		src[(*nsrc)++] = cur + (int)p1;
+		src[(*nsrc)++] = cur + (int)p2;
+		return 1;
+	case 49:								/* store_r14_indexed */
+		src[(*nsrc)++] = cur + 14;
+		src[(*nsrc)++] = cur + (int)p2;
+		return 1;
+	case 50:								/* store_r15_indexed */
+		src[(*nsrc)++] = cur + 15;
+		src[(*nsrc)++] = cur + (int)p2;
+		return 1;
+	case 60:								/* store_r14_ri */
+		src[(*nsrc)++] = cur + 14;
+		src[(*nsrc)++] = cur + (int)p1;
+		src[(*nsrc)++] = cur + (int)p2;
+		return 1;
+	case 61:								/* store_r15_ri */
+		src[(*nsrc)++] = cur + 15;
+		src[(*nsrc)++] = cur + (int)p1;
+		src[(*nsrc)++] = cur + (int)p2;
 		return 1;
 	case 57:								/* nop */
 		return 1;
@@ -1818,6 +2354,9 @@ static int gpu_idle_check_body(const uint32_t *delta, int cur, int alt)
 	int src[3];
 	int nsrc, dst, s, j, i;
 	uint32_t idx, p1, p2, ea;
+	uint32_t ldAddr[GPU_IDLE_MAX_INSN];		/* local-RAM longs the body reads */
+	uint32_t stAddr[GPU_IDLE_MAX_INSN];		/* local-RAM longs the body writes */
+	int nld = 0, nst = 0;
 
 	for (i = 0; i < 32; i++)
 	{
@@ -1902,8 +2441,74 @@ static int gpu_idle_check_body(const uint32_t *delta, int cur, int alt)
 			if (!GPU_IDLE_EA_OK(ea))
 				return 0;
 			break;
+		case 47:							/* store (long) */
+		case 49: case 50:					/* store_r14/15_indexed */
+		case 60: case 61:					/* store_r14/15_ri */
+			/* Admitted store -- see the "STORES" paragraph of the
+			 * header block.  The EA is rebuilt from the same raw
+			 * operands the opcode uses; every source register has
+			 * already passed the delta-zero test above (a counter
+			 * may not feed a store), so the EA and the value are
+			 * identical on every iteration.  Only GPU local RAM
+			 * ($F03000-$F03FFF, JTRM v8 p.36) is accepted, long-
+			 * aligned so the four bytes written are exactly
+			 * [ea, ea+3] whatever GPU_CORRECT_ALIGNMENT does to the
+			 * address, and so GPUWriteLong takes its plain SET32
+			 * branch: no G_FLAGS / G_CTRL / G_DIVCTRL decode, no
+			 * external bus, no interrupt, no register-bank switch. */
+			if (idx == 47)
+			{
+				if (!kok[cur + (int)p1])
+					return 0;
+				ea = kval[cur + (int)p1];
+			}
+			else if (idx == 49)
+			{
+				if (!kok[cur + 14])
+					return 0;
+				ea = kval[cur + 14] + (gpu_convert_zero[p1] << 2);
+			}
+			else if (idx == 50)
+			{
+				if (!kok[cur + 15])
+					return 0;
+				ea = kval[cur + 15] + (gpu_convert_zero[p1] << 2);
+			}
+			else if (idx == 60)
+			{
+				if (!kok[cur + 14] || !kok[cur + (int)p1])
+					return 0;
+				ea = kval[cur + 14] + kval[cur + (int)p1];
+			}
+			else
+			{
+				if (!kok[cur + 15] || !kok[cur + (int)p1])
+					return 0;
+				ea = kval[cur + 15] + kval[cur + (int)p1];
+			}
+			if ((ea & 3) != 0
+			    || ea < GPU_WORK_RAM_BASE || ea > GPU_WORK_RAM_BASE + 0xFFC)
+				return 0;
+			/* The body is fetched from this same SRAM: a store that
+			 * lands on any byte of [head, jr+3] (body, immediates,
+			 * delay slot) rewrites the code being skipped. */
+			if (ea + 3 >= idleProbeHead && ea <= idleProbeJr + 3)
+				return 0;
+			stAddr[nst++] = ea;
+			break;
 		default:
 			break;
+		}
+
+		/* Every load that reads GPU local RAM reads the whole long
+		 * containing its EA (loadb/loadw/load and the indexed forms all
+		 * mask, see gpu_opcode_load*).  Record it for the store-alias
+		 * test below; loads from main DRAM cannot overlap local RAM. */
+		if (idx == 39 || idx == 40 || idx == 41 || idx == 43 || idx == 44
+		    || idx == 58 || idx == 59)
+		{
+			if (ea >= GPU_WORK_RAM_BASE && ea <= GPU_WORK_RAM_BASE + 0xFFF)
+				ldAddr[nld++] = ea & 0xFFFFFFFC;
 		}
 
 		/* Propagate what we can still prove about the destination. */
@@ -1929,6 +2534,17 @@ static int gpu_idle_check_body(const uint32_t *delta, int cur, int alt)
 			}
 		}
 	}
+
+	/* No-alias rule: the loop only stays a fixed point if nothing it
+	 * reads can be changed by what it writes.  Any store long that
+	 * coincides with a local-RAM long some load in the body reads (the
+	 * polled flag itself, a table entry, ...) is turned down; so is a
+	 * load that precedes the store in program order, since the next
+	 * iteration would see the new value. */
+	for (s = 0; s < nst; s++)
+		for (j = 0; j < nld; j++)
+			if (stAddr[s] == ldAddr[j])
+				return 0;
 
 	return 1;
 }
@@ -1970,9 +2586,10 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		return cycles;
 	}
 
-	/* No IMASKCleared / retire-delay reset here, deliberately: the GPU
-	 * dispatches an IMASK-clearing G_FLAGS write synchronously inside
-	 * the store itself, and no store is admitted -- see theorem (2). */
+	/* No retire-delay reset here, deliberately: only a G_FLAGS store
+	 * opens a retire window, no G_FLAGS store is admitted (only
+	 * local-RAM long stores are), and the taken jr that got us here
+	 * retired any window ahead of it -- see theorem (2). */
 
 	/* A different loop showed up mid-probe.  Only then -- calling this
 	 * unconditionally would reset the probe of the loop we are actually
@@ -2000,6 +2617,7 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 		idleProbeHead  = head;
 		idleProbeJr    = jrAddr;
 		idleProbeBank  = gpu_reg;
+		idleProbeLdxFix = gpu_load_wb_fixups;
 		idleProbeStage = 1;
 		return cycles;
 	}
@@ -2026,6 +2644,18 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	    || idleProbeFc1 != idleProbeFc0
 	    || gpu_flag_z != idleProbeFz0 || gpu_flag_n != idleProbeFn0
 	    || gpu_flag_c != idleProbeFc0)
+	{
+		gpu_idle_memo_reject(head, jrAddr);
+		return cycles;
+	}
+
+	/* Issue #811: gpu_idle_check_body models a load followed by an
+	 * overwrite of its target in program order (the overwrite wins), but
+	 * the interpreter now lets the external load data land last (JTRM
+	 * Rev 8 p.136, TOM bug 13).  A loop in which that fired is not the
+	 * loop the dataflow proof describes: reject it.  Cold path, once per
+	 * probe -- nothing is added to the per-instruction loop. */
+	if (gpu_load_wb_fixups != idleProbeLdxFix)
 	{
 		gpu_idle_memo_reject(head, jrAddr);
 		return cycles;
@@ -2111,6 +2741,10 @@ static int32_t GPUIdleLoopProbe(int32_t cycles, uint32_t head, uint32_t jrAddr)
 	}
 	cycles -= n * cost;
 	gpu_exec_opcode_count += (uint32_t)n * opcost;
+#ifdef VJ_TRACE
+	if (gpu_busy_armed)	/* cold path: once per fast-forward */
+		gpu_busy_account(head, (uint32_t)(n * cost), (uint32_t)n * opcost);
+#endif
 
 	gpu_idle_skip_fires++;
 	gpu_idle_skip_iters   += (uint32_t)n;
@@ -2140,6 +2774,13 @@ void GPUExec(int32_t cycles)
    uint32_t riscScale;
    int      idleSkipActive;
    int      gdbArmedSlice;
+#ifdef VJ_TRACE
+   int      busyArmedSlice;   /* gpu_busy_* census, cached like gdbArmedSlice */
+#endif
+   /* Issue #811 late load write-back, armed for exactly the next
+    * instruction (see gpu_ldx_slot). */
+   uint32_t *ldxArmed = NULL;
+   uint32_t ldxVal = 0, ldxPc = 0;
 
    if (!GPU_RUNNING)
       return;
@@ -2179,10 +2820,20 @@ void GPUExec(int32_t cycles)
     * The vjtrace/gdb checks are RUNTIME checks for the same reason as
     * the DSP's: the test ABI is built with -DVJ_TRACE, and a compile-
     * time gate would make every headless harness silently measure a
-    * disabled feature. */
+    * disabled feature.
+    *
+    * riscClockScalePct is deliberately NOT a gate (#378): the scaled
+    * budget is handed out by JaguarExecuteNew, and the probe measures
+    * cost/opcost from live `cycles` deltas, so everything it skips is
+    * already in the scaled domain.  The one scale-dependent term in the
+    * loop below is gpu_stall_scale_accum, which only moves when
+    * gpu_bus_stall != 0, and that is structurally 0 in an admitted body:
+    * GPU_EXT_ACCESS charges only under busArbiter.enabled, pipeline
+    * stalls only under pipeTiming (both gated here), and
+    * GPUChargeBusStall is reached only by a blitter-register access,
+    * which GPU_IDLE_EA_OK (RAM / local SRAM only) never admits. */
    idleSkipActive = vjs.riscIdleSkip
-                 && !blitMemoMode && !blitMemoRecording
-                 && riscClockScalePct == 100
+                 && !blitMemoRecording
                  && !busArbiter.enabled
                  && !vjs.gpuPipelineTiming
                  && !(gpu_control & 0x18);
@@ -2211,12 +2862,21 @@ void GPUExec(int32_t cycles)
     * loop runs between retro_run() calls -- so refreshing after it is
     * sufficient. */
    gdbArmedSlice = gdbArmedGPU;
+   gpu_ldx_slot  = NULL;
+#ifdef VJ_TRACE
+   busyArmedSlice = gpu_busy_armed;
+#endif
 
-   while (cycles > 0 && GPU_RUNNING)
+   /* An armed late write-back runs one instruction past the budget so a
+    * load/overwrite pair never straddles a slice (see gpu_ldx_slot). */
+   while ((cycles > 0 || ldxArmed) && GPU_RUNNING)
    {
       uint16_t opcode;
       uint32_t index;
       uint32_t pcThis;
+#ifdef VJ_TRACE
+      int32_t  busyCyc0 = cycles;
+#endif
       gpuExecSliceRemaining = cycles;
 #ifdef VJ_TRACE
       VJT_PCHIST_GPU(gpu_pc);
@@ -2260,11 +2920,57 @@ void GPUExec(int32_t cycles)
        * charged, via the same gpu_bus_stall channel as DRAM costs). */
       if (pipeTiming)
          GPUPipeCheckUse(index);
+#ifdef __GNUC__
+      /* Direct-threaded dispatch (perf pass 2026-11): the handler runs as a
+       * label inside this function, not through executeOpcode().  That call
+       * was a call and a return per emulated instruction plus the spills
+       * either side of it, and executeOpcode() could never be inlined here
+       * because it holds label addresses and is recursive (jump/jr run their
+       * delay slot through it -- they still do, see gpu_opcode_jump).  The
+       * same GPU_OPCODE_LIST builds both tables, so the two copies of the
+       * handlers always agree. */
+      {
+         static const void *const gpu_exec_dispatch[64] = {
+#define GPU_X(name) &&gpu_exec_op_##name,
+            GPU_OPCODE_LIST(GPU_X)
+#undef GPU_X
+         };
+         goto *gpu_exec_dispatch[index];
+#define GPU_X(name) gpu_exec_op_##name: gpu_opcode_##name(); goto gpu_exec_dispatched;
+         GPU_OPCODE_LIST(GPU_X)
+#undef GPU_X
+      }
+      gpu_exec_dispatched: ;
+#else
       executeOpcode(index);
+#endif
+      /* Issue #811: the previous instruction was an external load and
+       * this one overwrote its target -- the load data lands last. */
+      if (ldxArmed)
+      {
+         if (pcThis == ldxPc
+               && &gpu_reg[gpu_opcode_second_parameter] == ldxArmed)
+         {
+            *ldxArmed = ldxVal;
+            gpu_load_wb_fixups++;
+         }
+         ldxArmed = NULL;
+      }
+      if (gpu_ldx_slot)
+      {
+         ldxArmed = GPULoadOverwritePeek(&ldxVal, &ldxPc);
+         gpu_ldx_slot = NULL;
+      }
       if (pipeTiming)
       {
          gpu_pipe_clock += (uint64_t)gpu_opcode_cycles[index] + gpu_bus_stall
                          + gpu_pipe_core_stall;
+         /* Diagnostics (test ABI): what the RISC actually spent.
+          * `issue` counts instructions, `ticks` counts ticks (the
+          * instruction's own cost plus the stalls charged to it). */
+         gpu_pipe_issue_total++;
+         gpu_pipe_ticks_total += (uint64_t)gpu_opcode_cycles[index]
+                               + gpu_bus_stall + gpu_pipe_core_stall;
          gpu_pipe_prev_dest =
             (gpu_pipe_flags[index] & 4) ? (uint8_t)gpu_opcode_second_parameter
                                         : (uint8_t)0xFF;
@@ -2302,13 +3008,30 @@ void GPUExec(int32_t cycles)
          cycles -= gpu_opcode_cycles[index] + (int32_t)gpu_bus_stall
                  + (int32_t)gpu_pipe_core_stall;
 
+#ifdef VJ_TRACE
+      if (busyArmedSlice)
+         gpu_busy_account(pcThis, (uint32_t)(busyCyc0 - cycles), 1);
+#endif
+
+      /* Age out a G_FLAGS store once the instruction that was already
+       * behind it in the pipeline has run (see GPUWriteLong, G_FLAGS
+       * case).  Retiring commits the register-bank switch the store
+       * selected and re-opens interrupt recognition.  Ahead of the idle
+       * probe and the SINGLE_STEP break below, so neither can skip it. */
+      if (gpuFlagsRetireDelay)
+      {
+         gpuFlagsRetireDelay--;
+         if (gpuFlagsRetireDelay == 0)
+            GPUFlagsRetire();
+      }
+
       /* Idle-loop fast-forward (issue #569, GPU port).  A taken `jr`
-       * that landed on or behind its own address, at most 8 words back,
-       * is the only candidate; the unsigned difference rejects a
-       * not-taken jr (pc = pcThis + 2) and every forward branch in one
-       * compare. */
+       * that landed on or behind its own address, at most 15 words back
+       * (the jr's full reach), is the only candidate; the unsigned
+       * difference rejects a not-taken jr (pc = pcThis + 2) and every
+       * forward branch in one compare. */
       if (idleSkipActive && index == 53
-          && (uint32_t)(pcThis - gpu_pc) <= 14)
+          && (uint32_t)(pcThis - gpu_pc) <= GPU_IDLE_MAX_JR_REACH)
          cycles = GPUIdleLoopProbe(cycles, gpu_pc, pcThis);
 
       /* Single-step barrier (G_CTRL SINGLE_STEP, bit 3): a running RISC core
@@ -2341,106 +3064,16 @@ INLINE static void executeOpcode(uint32_t index) {
 	 * dispatch and lets the branch predictor track each opcode
 	 * independently. */
 	static const void *gpu_dispatch[64] = {
-		&&gpu_op_add,             &&gpu_op_addc,
-		&&gpu_op_addq,            &&gpu_op_addqt,
-		&&gpu_op_sub,             &&gpu_op_subc,
-		&&gpu_op_subq,            &&gpu_op_subqt,
-		&&gpu_op_neg,             &&gpu_op_and,
-		&&gpu_op_or,              &&gpu_op_xor,
-		&&gpu_op_not,             &&gpu_op_btst,
-		&&gpu_op_bset,            &&gpu_op_bclr,
-		&&gpu_op_mult,            &&gpu_op_imult,
-		&&gpu_op_imultn,          &&gpu_op_resmac,
-		&&gpu_op_imacn,           &&gpu_op_div,
-		&&gpu_op_abs,             &&gpu_op_sh,
-		&&gpu_op_shlq,            &&gpu_op_shrq,
-		&&gpu_op_sha,             &&gpu_op_sharq,
-		&&gpu_op_ror,             &&gpu_op_rorq,
-		&&gpu_op_cmp,             &&gpu_op_cmpq,
-		&&gpu_op_sat8,            &&gpu_op_sat16,
-		&&gpu_op_move,            &&gpu_op_moveq,
-		&&gpu_op_moveta,          &&gpu_op_movefa,
-		&&gpu_op_movei,           &&gpu_op_loadb,
-		&&gpu_op_loadw,           &&gpu_op_load,
-		&&gpu_op_loadp,           &&gpu_op_load_r14_indexed,
-		&&gpu_op_load_r15_indexed,&&gpu_op_storeb,
-		&&gpu_op_storew,          &&gpu_op_store,
-		&&gpu_op_storep,          &&gpu_op_store_r14_indexed,
-		&&gpu_op_store_r15_indexed,&&gpu_op_move_pc,
-		&&gpu_op_jump,            &&gpu_op_jr,
-		&&gpu_op_mmult,           &&gpu_op_mtoi,
-		&&gpu_op_normi,           &&gpu_op_nop,
-		&&gpu_op_load_r14_ri,     &&gpu_op_load_r15_ri,
-		&&gpu_op_store_r14_ri,    &&gpu_op_store_r15_ri,
-		&&gpu_op_sat24,           &&gpu_op_pack
+#define GPU_X(name) &&gpu_op_##name,
+		GPU_OPCODE_LIST(GPU_X)
+#undef GPU_X
 	};
 
 	goto *gpu_dispatch[index];
 
-	gpu_op_add:             gpu_opcode_add();             return;
-	gpu_op_addc:            gpu_opcode_addc();            return;
-	gpu_op_addq:            gpu_opcode_addq();            return;
-	gpu_op_addqt:           gpu_opcode_addqt();           return;
-	gpu_op_sub:             gpu_opcode_sub();             return;
-	gpu_op_subc:            gpu_opcode_subc();            return;
-	gpu_op_subq:            gpu_opcode_subq();            return;
-	gpu_op_subqt:           gpu_opcode_subqt();           return;
-	gpu_op_neg:             gpu_opcode_neg();             return;
-	gpu_op_and:             gpu_opcode_and();             return;
-	gpu_op_or:              gpu_opcode_or();              return;
-	gpu_op_xor:             gpu_opcode_xor();             return;
-	gpu_op_not:             gpu_opcode_not();             return;
-	gpu_op_btst:            gpu_opcode_btst();            return;
-	gpu_op_bset:            gpu_opcode_bset();            return;
-	gpu_op_bclr:            gpu_opcode_bclr();            return;
-	gpu_op_mult:            gpu_opcode_mult();            return;
-	gpu_op_imult:           gpu_opcode_imult();           return;
-	gpu_op_imultn:          gpu_opcode_imultn();          return;
-	gpu_op_resmac:          gpu_opcode_resmac();          return;
-	gpu_op_imacn:           gpu_opcode_imacn();           return;
-	gpu_op_div:             gpu_opcode_div();             return;
-	gpu_op_abs:             gpu_opcode_abs();             return;
-	gpu_op_sh:              gpu_opcode_sh();              return;
-	gpu_op_shlq:            gpu_opcode_shlq();            return;
-	gpu_op_shrq:            gpu_opcode_shrq();            return;
-	gpu_op_sha:             gpu_opcode_sha();             return;
-	gpu_op_sharq:           gpu_opcode_sharq();           return;
-	gpu_op_ror:             gpu_opcode_ror();             return;
-	gpu_op_rorq:            gpu_opcode_rorq();            return;
-	gpu_op_cmp:             gpu_opcode_cmp();             return;
-	gpu_op_cmpq:            gpu_opcode_cmpq();            return;
-	gpu_op_sat8:            gpu_opcode_sat8();            return;
-	gpu_op_sat16:           gpu_opcode_sat16();           return;
-	gpu_op_move:            gpu_opcode_move();            return;
-	gpu_op_moveq:           gpu_opcode_moveq();           return;
-	gpu_op_moveta:          gpu_opcode_moveta();          return;
-	gpu_op_movefa:          gpu_opcode_movefa();          return;
-	gpu_op_movei:           gpu_opcode_movei();           return;
-	gpu_op_loadb:           gpu_opcode_loadb();           return;
-	gpu_op_loadw:           gpu_opcode_loadw();           return;
-	gpu_op_load:            gpu_opcode_load();            return;
-	gpu_op_loadp:           gpu_opcode_loadp();           return;
-	gpu_op_load_r14_indexed:gpu_opcode_load_r14_indexed();return;
-	gpu_op_load_r15_indexed:gpu_opcode_load_r15_indexed();return;
-	gpu_op_storeb:          gpu_opcode_storeb();          return;
-	gpu_op_storew:          gpu_opcode_storew();          return;
-	gpu_op_store:           gpu_opcode_store();           return;
-	gpu_op_storep:          gpu_opcode_storep();          return;
-	gpu_op_store_r14_indexed:gpu_opcode_store_r14_indexed();return;
-	gpu_op_store_r15_indexed:gpu_opcode_store_r15_indexed();return;
-	gpu_op_move_pc:         gpu_opcode_move_pc();         return;
-	gpu_op_jump:            gpu_opcode_jump();            return;
-	gpu_op_jr:              gpu_opcode_jr();              return;
-	gpu_op_mmult:           gpu_opcode_mmult();           return;
-	gpu_op_mtoi:            gpu_opcode_mtoi();            return;
-	gpu_op_normi:           gpu_opcode_normi();           return;
-	gpu_op_nop:             gpu_opcode_nop();             return;
-	gpu_op_load_r14_ri:     gpu_opcode_load_r14_ri();     return;
-	gpu_op_load_r15_ri:     gpu_opcode_load_r15_ri();     return;
-	gpu_op_store_r14_ri:    gpu_opcode_store_r14_ri();    return;
-	gpu_op_store_r15_ri:    gpu_opcode_store_r15_ri();    return;
-	gpu_op_sat24:           gpu_opcode_sat24();           return;
-	gpu_op_pack:            gpu_opcode_pack();            return; /* NOLINT(readability-redundant-control-flow) -- goto target */
+#define GPU_X(name) gpu_op_##name: gpu_opcode_##name(); return;
+	GPU_OPCODE_LIST(GPU_X)
+#undef GPU_X
 #else
 	/* Switch fallback for MSVC and other non-GNU compilers */
 	switch (index) {
@@ -2559,9 +3192,23 @@ INLINE static void gpu_opcode_jump(void)
 
    if (BRANCH_CONDITION(IMM_2))
    {
+      /* The target register is latched a pipeline stage before a
+       * G_FLAGS store in the slot ahead of us can retire, so RM still
+       * reads the bank that was live when that store issued -- the
+       * switch is deferred until it retires.  See the G_FLAGS case in
+       * GPUWriteLong. */
       uint32_t delayed_pc = RM;
       uint16_t ds_opcode;
       uint32_t ds_index;
+      /* The delay slot is the second instruction behind such a store,
+       * past the retire window: commit the bank switch before it runs.
+       * Interrupt recognition waits until after the redirect below --
+       * JTRM v8 p.39: a jump is atomic with the instruction after it. */
+      if (gpuFlagsRetireDelay)
+      {
+         gpuFlagsRetireDelay = 0;
+         GPUUpdateRegisterBanks();
+      }
       /* Inline delay-slot: fetch-decode-execute one instruction at current
        * PC before applying the branch target.  This replaces the old
        * recursive GPUExec(1) call, avoiding full function-call overhead,
@@ -2598,6 +3245,15 @@ INLINE static void gpu_opcode_jump(void)
        * return address -- do not clobber the vector. */
       if (!gpu_ds_irq_dispatched)
          gpu_pc = delayed_pc;
+      /* AFTER the redirect, never before: a G_FLAGS store the delay slot
+       * just issued (the canonical `jump (Rret); store Rflags,(G_FLAGS)`
+       * ISR epilogue) retires as the pipeline refills from the target, so
+       * the target sees the new bank; and the interrupt re-check it owes
+       * -- or the one a store just ahead of this jump still owes -- now
+       * pushes the target as the return address.  Dispatching before the
+       * gpu_pc assignment would have it overwrite the vector. */
+      if (gpuFlagsRetireDelay || gpuFlagsIRQPending)
+         GPUFlagsRetire();
    }
 }
 
@@ -2612,6 +3268,12 @@ INLINE static void gpu_opcode_jr(void)
       int32_t delayed_pc = gpu_pc + (offset * 2);
       uint16_t ds_opcode;
       uint32_t ds_index;
+      /* Same retire-window commits as gpu_opcode_jump. */
+      if (gpuFlagsRetireDelay)
+      {
+         gpuFlagsRetireDelay = 0;
+         GPUUpdateRegisterBanks();
+      }
       /* Inline delay-slot: fetch-decode-execute one instruction at current
        * PC before applying the branch target.  Same rationale as in
        * gpu_opcode_jump above. */
@@ -2644,11 +3306,14 @@ INLINE static void gpu_opcode_jr(void)
        * the delay-slot instruction. */
       if (!gpu_ds_irq_dispatched)
          gpu_pc = delayed_pc;
+      /* Same post-redirect retire as gpu_opcode_jump. */
+      if (gpuFlagsRetireDelay || gpuFlagsIRQPending)
+         GPUFlagsRetire();
    }
 }
 
 
-INLINE static void gpu_opcode_add(void)
+GPU_OP_HOT void gpu_opcode_add(void)
 {
    uint32_t res = RN + RM;
    CLR_ZNC; SET_ZNC_ADD(RN, RM, res);
@@ -2656,7 +3321,7 @@ INLINE static void gpu_opcode_add(void)
 }
 
 
-INLINE static void gpu_opcode_addc(void)
+GPU_OP_HOT void gpu_opcode_addc(void)
 {
    uint64_t res = (uint64_t)RN + (uint64_t)RM + (uint64_t)gpu_flag_c;
    gpu_flag_c = (uint8_t)((res >> 32) & 0x01);
@@ -2665,7 +3330,7 @@ INLINE static void gpu_opcode_addc(void)
 }
 
 
-INLINE static void gpu_opcode_addq(void)
+GPU_OP_HOT void gpu_opcode_addq(void)
 {
    uint32_t r1 = gpu_convert_zero[IMM_1];
    uint32_t res = RN + r1;
@@ -2680,7 +3345,7 @@ INLINE static void gpu_opcode_addqt(void)
 }
 
 
-INLINE static void gpu_opcode_sub(void)
+GPU_OP_HOT void gpu_opcode_sub(void)
 {
    uint32_t res = RN - RM;
    SET_ZNC_SUB(RN, RM, res);
@@ -2688,7 +3353,7 @@ INLINE static void gpu_opcode_sub(void)
 }
 
 
-INLINE static void gpu_opcode_subc(void)
+GPU_OP_HOT void gpu_opcode_subc(void)
 {
    // This is how the GPU ALU does it--Two's complement with inverted carry
    uint64_t res = (uint64_t)RN + (uint64_t)(RM ^ 0xFFFFFFFF) + (gpu_flag_c ^ 1);
@@ -2699,7 +3364,7 @@ INLINE static void gpu_opcode_subc(void)
 }
 
 
-INLINE static void gpu_opcode_subq(void)
+GPU_OP_HOT void gpu_opcode_subq(void)
 {
    uint32_t r1 = gpu_convert_zero[IMM_1];
    uint32_t res = RN - r1;
@@ -2721,7 +3386,7 @@ INLINE static void gpu_opcode_cmp(void)
 }
 
 
-INLINE static void gpu_opcode_cmpq(void)
+GPU_OP_HOT void gpu_opcode_cmpq(void)
 {
    static int32_t sqtable[32] =
    { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,-16,-15,-14,-13,-12,-11,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1 };
@@ -2787,7 +3452,7 @@ INLINE static void gpu_opcode_sat24(void)
 }
 
 
-INLINE static void gpu_opcode_store_r14_indexed(void)
+GPU_OP_HOT void gpu_opcode_store_r14_indexed(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[14] + (gpu_convert_zero[IMM_1] << 2);
@@ -2807,7 +3472,7 @@ INLINE static void gpu_opcode_store_r14_indexed(void)
 }
 
 
-INLINE static void gpu_opcode_store_r15_indexed(void)
+GPU_OP_HOT void gpu_opcode_store_r15_indexed(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[15] + (gpu_convert_zero[IMM_1] << 2);
@@ -2827,7 +3492,7 @@ INLINE static void gpu_opcode_store_r15_indexed(void)
 }
 
 
-INLINE static void gpu_opcode_load_r14_ri(void)
+GPU_OP_HOT void gpu_opcode_load_r14_ri(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[14] + RM;
@@ -2847,7 +3512,7 @@ INLINE static void gpu_opcode_load_r14_ri(void)
 }
 
 
-INLINE static void gpu_opcode_load_r15_ri(void)
+GPU_OP_HOT void gpu_opcode_load_r15_ri(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[15] + RM;
@@ -2867,7 +3532,7 @@ INLINE static void gpu_opcode_load_r15_ri(void)
 }
 
 
-INLINE static void gpu_opcode_store_r14_ri(void)
+GPU_OP_HOT void gpu_opcode_store_r14_ri(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[14] + RM;
@@ -2887,7 +3552,7 @@ INLINE static void gpu_opcode_store_r14_ri(void)
 }
 
 
-INLINE static void gpu_opcode_store_r15_ri(void)
+GPU_OP_HOT void gpu_opcode_store_r15_ri(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT_STORE
    uint32_t address = gpu_reg[15] + RM;
@@ -2923,7 +3588,7 @@ INLINE static void gpu_opcode_pack(void)
 }
 
 
-INLINE static void gpu_opcode_storeb(void)
+GPU_OP_HOT void gpu_opcode_storeb(void)
 {
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
       GPUWriteLong(RM, RN & 0xFF, GPU);
@@ -2935,7 +3600,7 @@ INLINE static void gpu_opcode_storeb(void)
 }
 
 
-INLINE static void gpu_opcode_storew(void)
+GPU_OP_HOT void gpu_opcode_storew(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
@@ -2957,7 +3622,7 @@ INLINE static void gpu_opcode_storew(void)
 }
 
 
-INLINE static void gpu_opcode_store(void)
+GPU_OP_HOT void gpu_opcode_store(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
@@ -2995,7 +3660,7 @@ INLINE static void gpu_opcode_store(void)
  * only mask GPU local RAM.  Masking those too is left alone deliberately: it
  * is not needed for #138 and it does perturb Ruiner Pinball and Super Burnout,
  * which needs its own before/after evidence rather than riding along here. */
-INLINE static void gpu_opcode_storep(void)
+GPU_OP_HOT void gpu_opcode_storep(void)
 {
    /* One 64-bit phrase = one bus transaction (JTRM: "the memory
     * controller makes it all look 64 bits wide"), not two 32-bit ones. */
@@ -3004,7 +3669,7 @@ INLINE static void gpu_opcode_storep(void)
    GPUWriteLong((RM & 0xFFFFFFF8) + 4, RN, GPU);
 }
 
-INLINE static void gpu_opcode_loadb(void)
+GPU_OP_HOT void gpu_opcode_loadb(void)
 {
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
    {
@@ -3030,7 +3695,7 @@ INLINE static void gpu_opcode_loadb(void)
 }
 
 
-INLINE static void gpu_opcode_loadw(void)
+GPU_OP_HOT void gpu_opcode_loadw(void)
 {
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
    {
@@ -3063,7 +3728,7 @@ INLINE static void gpu_opcode_loadw(void)
    to test that. They seem to be stable, though, which would indicate such a mechanism.
    Sometimes, however, the off by 2 case returns $12345678!
    */
-INLINE static void gpu_opcode_load(void)
+GPU_OP_HOT void gpu_opcode_load(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    GPU_PIPE_LOAD(RM);
@@ -3075,7 +3740,7 @@ INLINE static void gpu_opcode_load(void)
 }
 
 
-INLINE static void gpu_opcode_loadp(void)
+GPU_OP_HOT void gpu_opcode_loadp(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    if ((RM >= 0xF03000) && (RM <= 0xF03FFF))
@@ -3099,7 +3764,7 @@ INLINE static void gpu_opcode_loadp(void)
 }
 
 
-INLINE static void gpu_opcode_load_r14_indexed(void)
+GPU_OP_HOT void gpu_opcode_load_r14_indexed(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[14] + (gpu_convert_zero[IMM_1] << 2);
@@ -3119,7 +3784,7 @@ INLINE static void gpu_opcode_load_r14_indexed(void)
 }
 
 
-INLINE static void gpu_opcode_load_r15_indexed(void)
+GPU_OP_HOT void gpu_opcode_load_r15_indexed(void)
 {
 #ifdef GPU_CORRECT_ALIGNMENT
    uint32_t address = gpu_reg[15] + (gpu_convert_zero[IMM_1] << 2);
@@ -3139,10 +3804,28 @@ INLINE static void gpu_opcode_load_r15_indexed(void)
 }
 
 
-INLINE static void gpu_opcode_movei(void)
+GPU_OP_HOT void gpu_opcode_movei(void)
 {
    // This instruction is followed by 32-bit value in LSW / MSW format...
-   RN = (uint32_t)GPUReadWord(gpu_pc, GPU) | ((uint32_t)GPUReadWord(gpu_pc + 2, GPU) << 16);
+   /* The immediate is almost always in local RAM, right behind the opcode
+    * the exec loop just fetched from gpu_ram_8: read it the same way instead
+    * of through two GPUReadWord calls (each a range-check chain and a call
+    * the compiler cannot see through).  movei is the most frequent GPU
+    * opcode in a 3D renderer (every constant, address and table base), and
+    * those two calls were ~7% of a GPU-bound frame (perf pass 2026-11).
+    * Both words must lie inside the 4 KB: an immediate straddling the end
+    * of local RAM takes the general path, exactly as before.  The upper
+    * bound is written without adding to gpu_pc, so a pc near 0xFFFFFFFF
+    * (a wild jump) cannot wrap into the fast path and index outside
+    * gpu_ram_8 (review of #1137). */
+   if (gpu_pc >= GPU_WORK_RAM_BASE && gpu_pc <= GPU_WORK_RAM_BASE + 0x0FFC)
+   {
+      uint32_t off = gpu_pc - GPU_WORK_RAM_BASE;
+      RN = ((uint32_t)gpu_ram_8[off] << 8) | (uint32_t)gpu_ram_8[off + 1]
+         | ((uint32_t)gpu_ram_8[off + 2] << 24) | ((uint32_t)gpu_ram_8[off + 3] << 16);
+   }
+   else
+      RN = (uint32_t)GPUReadWord(gpu_pc, GPU) | ((uint32_t)GPUReadWord(gpu_pc + 2, GPU) << 16);
    gpu_pc += 4;
 }
 
@@ -3177,7 +3860,7 @@ INLINE static void gpu_opcode_resmac(void)
 }
 
 
-INLINE static void gpu_opcode_imult(void)
+GPU_OP_HOT void gpu_opcode_imult(void)
 {
    RN = (int16_t)RN * (int16_t)RM;
    SET_ZN(RN);
@@ -3228,23 +3911,31 @@ INLINE static void gpu_opcode_mtoi(void)
 }
 
 
+/* NORMI: the right shift that normalises an unsigned integer "as an IEEE
+ * 32-bit floating point value" (JTRM v8 p.52), i.e. that puts the top set
+ * bit at bit 23, the hidden-bit position.  So the result is (index of the
+ * top set bit) - 23: NORMI 1 = -23, NORMI $800000 = 0, NORMI $80000000 = 8.
+ * The TOM netlist (ARITH.NET "normalisation integer generator") encodes
+ * exactly that, and gives -32 for a zero source (normi[5] set because no
+ * bit at 23 or above is set, normi[4..0] clear).
+ *
+ * The old code normalised to bit 22 and returned one too many everywhere
+ * (0 for a zero source).  Club Drive indexes its four-entry screen-corner
+ * clip table with (NORMI(outcode) << 3) & $1F, so every clip corner came
+ * out rotated by one; a polygon that crossed two screen edges got the wrong
+ * corner, the edge walker bailed on the non-monotonic result with its
+ * return stack (r10) still borrowed as scratch, and the GPU jumped into
+ * main RAM (#611). */
 INLINE static void gpu_opcode_normi(void)
 {
    uint32_t _RM = RM;
-   uint32_t res = 0;
+   uint32_t res = (uint32_t)-32;
 
    if (_RM)
    {
-      while ((_RM & 0xFFC00000) == 0)
-      {
-         _RM <<= 1;
-         res--;
-      }
-      while ((_RM & 0xFF800000) != 0)
-      {
-         _RM >>= 1;
+      res = (uint32_t)-23;
+      while ((_RM >>= 1) != 0)
          res++;
-      }
    }
    RN = res;
    SET_ZN(res);
@@ -3254,7 +3945,7 @@ INLINE static void gpu_opcode_mmult(void)
 {
    unsigned i;
    int count	= gpu_matrix_control & 0x0F;	// Matrix width
-   uint32_t addr = gpu_pointer_to_matrix;		// In the GPU's RAM
+   uint32_t addr = 0xF03000 | (gpu_pointer_to_matrix & 0xFFC);		// In the GPU's RAM
    int64_t accum = 0;
    uint32_t res;
 
@@ -3275,7 +3966,7 @@ INLINE static void gpu_opcode_mmult(void)
 
          b = ((int16_t)GPUReadWord(addr + 2, GPU));
          accum += a * b;
-         addr += 4 * count;
+         addr = 0xF03000 | ((addr + 4 * count) & 0xFFC);
       }
    }
    else										// Row stepping
@@ -3291,16 +3982,19 @@ INLINE static void gpu_opcode_mmult(void)
 
          b = ((int16_t)GPUReadWord(addr + 2, GPU));
          accum += a * b;
-         addr += 4;
+         addr = 0xF03000 | ((addr + 4) & 0xFFC);
       }
    }
+   /* SYSTOLIC.NET MACOUNT is the live ten-bit address counter,
+    * not a temporary copy: later MMULTs continue where it stopped. */
+   gpu_pointer_to_matrix = addr;
    RN = res = (int32_t)accum;
    // carry flag to do (out of the last add)
    SET_ZN(res);
 }
 
 
-INLINE static void gpu_opcode_abs(void)
+GPU_OP_HOT void gpu_opcode_abs(void)
 {
    gpu_flag_c = RN >> 31;
    if (RN == 0x80000000)
@@ -3317,31 +4011,13 @@ INLINE static void gpu_opcode_abs(void)
 
 INLINE static void gpu_opcode_div(void)	// RN / RM
 {
-   unsigned i;
-   // Real algorithm, courtesy of SCPCD: NYAN!
-   uint32_t q = RN;
-   uint32_t r = 0;
-
-   // If 16.16 division, stuff top 16 bits of RN into remainder and put the
-   // bottom 16 of RN in top 16 of quotient
-   if (gpu_div_control & 0x01)
-      q <<= 16, r = RN >> 16;
-
-   for(i=0; i<32; i++)
-   {
-      uint32_t sign = r & 0x80000000;
-      r = (r << 1) | ((q >> 31) & 0x01);
-      r += (sign ? RM : -RM);
-      q = (q << 1) | (((~r) >> 31) & 0x01);
-   }
-
-   RN = q;
-   gpu_remain = r;
-
+   /* 33-bit non-restoring divide, netlist-exact (risc_div.h): correct
+    * for divisors above $80000000. */
+   RN = risc_divide(RN, RM, gpu_div_control & 0x01, &gpu_remain);
 }
 
 
-INLINE static void gpu_opcode_imultn(void)
+GPU_OP_HOT void gpu_opcode_imultn(void)
 {
    uint32_t res = (int32_t)((int16_t)RN * (int16_t)RM);
    gpu_acc = (int32_t)res;
@@ -3367,7 +4043,7 @@ INLINE static void gpu_opcode_shlq(void)
 }
 
 
-INLINE static void gpu_opcode_shrq(void)
+GPU_OP_HOT void gpu_opcode_shrq(void)
 {
    int32_t r1 = gpu_convert_zero[IMM_1];
    uint32_t res = RN >> r1;
@@ -3385,7 +4061,7 @@ INLINE static void gpu_opcode_ror(void)
 }
 
 
-INLINE static void gpu_opcode_rorq(void)
+GPU_OP_HOT void gpu_opcode_rorq(void)
 {
    /* gpu_convert_zero[0] returns 32 (rotate-by-0 means rotate-by-full-word
     * which is a no-op).  Masking to 0x1F maps 32 -> 0, preserving that
@@ -3398,7 +4074,7 @@ INLINE static void gpu_opcode_rorq(void)
 }
 
 
-INLINE static void gpu_opcode_sha(void)
+GPU_OP_HOT void gpu_opcode_sha(void)
 {
    uint32_t res;
 
@@ -3417,7 +4093,7 @@ INLINE static void gpu_opcode_sha(void)
 }
 
 
-INLINE static void gpu_opcode_sharq(void)
+GPU_OP_HOT void gpu_opcode_sharq(void)
 {
    uint32_t res = (int32_t)RN >> gpu_convert_zero[IMM_1];
    SET_ZN(res); gpu_flag_c = RN & 0x01;
@@ -3425,7 +4101,7 @@ INLINE static void gpu_opcode_sharq(void)
 }
 
 
-INLINE static void gpu_opcode_sh(void)
+GPU_OP_HOT void gpu_opcode_sh(void)
 {
    if (RM & 0x80000000)		// Shift left
    {
@@ -3467,8 +4143,18 @@ size_t GPUStateSave(uint8_t *buf)
    STATE_SAVE_BUF(buf, gpu_reg_bank_0, sizeof(gpu_reg_bank_0));
    STATE_SAVE_BUF(buf, gpu_reg_bank_1, sizeof(gpu_reg_bank_1));
 
-   /* Save which register bank is active (0 or 1) */
-   active_bank = (gpu_reg == gpu_reg_bank_0) ? 0 : 1;
+   /* Bit 0: the live bank.  Bits 1-2: an un-retired G_FLAGS store's
+    * remaining delay (GPU_FLAGS_RETIRE_DELAY).  Bit 3: the interrupt
+    * re-check that store owes (gpuFlagsIRQPending).  While a window is
+    * outstanding the live bank is the PRE-store bank and the switch is
+    * still owed, so a state captured between the store and the
+    * instruction behind it must carry both or that instruction runs in the
+    * wrong bank after a load (run-ahead / netplay, #400 class).  States
+    * written before #865 hold 0 or 1 here, i.e. no window -- no layout
+    * change (v17 extended in place, see state.h). */
+   active_bank = (uint8_t)(((gpu_reg == gpu_reg_bank_0) ? 0 : 1)
+                           | ((gpuFlagsRetireDelay & 3) << 1)
+                           | ((gpuFlagsIRQPending & 1) << 3));
    STATE_SAVE_VAR(buf, active_bank);
 
    STATE_SAVE_VAR(buf, gpu_instruction);
@@ -3505,7 +4191,7 @@ size_t GPUStateLoad(const uint8_t *buf)
 
    /* Restore register bank pointers */
    STATE_LOAD_VAR(buf, active_bank);
-   if (active_bank == 0)
+   if ((active_bank & 1) == 0)
    {
       gpu_reg = gpu_reg_bank_0;
       gpu_alternate_reg = gpu_reg_bank_1;
@@ -3515,6 +4201,11 @@ size_t GPUStateLoad(const uint8_t *buf)
       gpu_reg = gpu_reg_bank_1;
       gpu_alternate_reg = gpu_reg_bank_0;
    }
+   /* An un-retired G_FLAGS store rides in bits 1-3 (see GPUStateSave). */
+   gpuFlagsRetireDelay = (active_bank >> 1) & 3;
+   if (gpuFlagsRetireDelay > GPU_FLAGS_RETIRE_DELAY)
+      gpuFlagsRetireDelay = GPU_FLAGS_RETIRE_DELAY;
+   gpuFlagsIRQPending = (gpuFlagsRetireDelay && (active_bank & 8)) ? 1 : 0;
 
    STATE_LOAD_VAR(buf, gpu_instruction);
    STATE_LOAD_VAR(buf, gpu_opcode_first_parameter);

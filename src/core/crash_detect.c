@@ -2,11 +2,14 @@
 
 #include "crash_detect.h"
 #include "log.h"
+#include "vj_frontend_ext.h"
 #include "../jerry/dsp.h"   /* DSPIsRunning() returns bool -- match the canonical decl */
 #include "../tom/gpu.h"     /* GPUIsRunning() */
+#include "../tom/blitter.h" /* BlitterNeverEnds() -- shared never-ending-blit predicate */
 #include "../cd/cdrom.h"    /* CDROMDiagGetSeekWedgeState(), CDTraceDump() */
 #include "../tom/shadowfb.h" /* shadowHiresActive + resolve counters */
 #include "settings.h"       /* bootConfig.isCDGame */
+#include "../m68000/m68kinterface.h" /* m68k_get_reg() for inframe_hang */
 #include <boolean.h>        /* project shim; bool / true / false */
 #include <stdint.h>
 #include <stddef.h>
@@ -66,25 +69,60 @@ extern uint32_t dsp_exec_opcode_count;
 
 /* cd_seek_wedge: a CD seek was issued but the FIFO drain counter (see
  * CDROMDiagGetSeekWedgeState()) hasn't advanced in this many frames while
- * a processor is still running. SEEK_DELAY_TICKS in cdrom.c is ~100
+ * a processor is still running AND the drive still owes data (see
+ * CrashDetectCDSeekWedgeFrame()). SEEK_DELAY_TICKS in cdrom.c is ~100
  * halfline ticks (~0.2 frames at NTSC's ~524 halflines/frame) even for a
  * from-scratch seek, so 300 frames (5 sec) is far beyond any legitimate
  * seek.
  *
- * KNOWN BENIGN CASE: a title that legitimately goes CD-idle for >5s
- * fires this too -- the signature cannot tell "game stopped draining
- * because it wedged" from "game finished the transfer and doesn't need
- * the disc right now".  Ground truth: Myst (bios mode) fires
- * cd_seek_wedge at ~frame 2260 with the drain frozen at the intro
- * movie's payload end (LBA 21189) while the game plays the movie's
- * ~6-second all-black dramatic pause (Cyan logo -> black -> match
- * strike -> burning MYST logo) entirely from RAM; the movie clock
- * (TOM PIT -> GPU IRQ2 -> $1D58C accumulator) keeps ticking at 12 Hz
- * throughout and the next asset loads right on schedule.  HLE mode
- * shows the identical black window (fires video_stall instead).
- * Corroborate with the trace ring / a longer freeze window before
- * treating a lone cd_seek_wedge line as a real stall. */
+ * Drains frozen alone is NOT a wedge: a game that finished its transfer
+ * stops draining and plays from RAM (Myst's ~6 s black pause after the
+ * intro movie, Primal Rage / BrainDead 13 after their FMV loads).  Issue
+ * #741 measured 15 such fires across 7 bios-mode titles that all went on
+ * to run: every one had BUTCH low byte $02 -- the engine's ISR clears the
+ * master interrupt enable (bit 0) to signal completion.  Philia (bios)
+ * ends its transfer the other way: BUTCH stays $03 but it clears I2CNTRL
+ * bit 2 (I2S FIFO data enable) and waits for a button.  The real
+ * IMASK-stuck transfer wedge (7c98e16, re-broken as a control) has both
+ * still on -- BUTCH $03, I2CNTRL bit 2 set -- with nobody servicing the
+ * interrupt.  FIFO-level state does not separate them (fifoDataReady=1 and
+ * cdPlaying=1 in the BUTCH-$02 fires and in the wedge alike). */
 #define WEDGE_FRAMES_CD_SEEK 300
+
+/* BUTCH interrupt-control low byte: master enable | FIFO half-full enable. */
+#define CD_BUTCH_FIFO_XFER_IRQS 0x03u
+/* I2CNTRL low byte: I2S FIFO data enable. */
+#define CD_I2S_FIFO_ENABLE      0x04u
+
+/* inframe_hang (issue #740): a blit this large cannot be legitimate.
+ * 2^24 pixels sweeps all 2 MB of main RAM at 1bpp eight times over; the
+ * largest real blits are full-screen clears (~10^5 pixels).  The case that
+ * motivated it: Music Demo (ScatoLOGIC) in BIOS mode, where a wedged GPU
+ * writes $2710826D into B_COUNT (334M pixels) -- the accurate blitter runs
+ * it for hours inside one register write and retro_run never returns. */
+#define INFRAME_BLIT_PIXELS_MAX 0x01000000u
+
+/* Work the DEFAULT (accurate) engine actually does for a B_COUNT, which is
+ * what can hang the host -- not the JTRM's nominal size.  JTRM v8 (BLIT_COUNT
+ * $F0223C) says each 16-bit counter takes 1..65536 with 0 encoding 65536.
+ * The outer counter runs that way (ocount-- from 0 wraps to $FFFF).  The
+ * inner one does not: INNER.NET (jag_sim netlists/tom) asserts inner0 when
+ * the count is zero OR has underflowed (Inner0t/Uflowt, ~lines 662-673), and
+ * BlitterMidsummer2 matches it, so a 0 inner count stops after its first
+ * step -- at most one phrase, 64 pixels at 1bpp.  The pixel count assumes
+ * the counter actually decrements; the one shape where it cannot (phrase
+ * mode below 8bpp) is CrashDetectBlitNeverEnds.  Williams/Telegames carts (Troy
+ * Aikman, Double Dragon V, Brutal Sports Football) write B_COUNT=0 at boot
+ * and run fine; counting that as 2^32 pixels was a false alarm. */
+static uint32_t inframe_blit_inner(uint32_t b_count)
+{
+   return (b_count & 0xFFFFu) ? (b_count & 0xFFFFu) : 64u;
+}
+
+static uint32_t inframe_blit_outer(uint32_t b_count)
+{
+   return (b_count >> 16) ? (b_count >> 16) : 0x10000u;
+}
 
 /* Halfline expectation per frame: 524 NTSC, 624 PAL.  Anomaly band is +/- 4. */
 
@@ -111,6 +149,10 @@ static unsigned fb_same_hash_frames;
 
 static uint32_t last_cd_fifo_drains;
 static unsigned cd_seek_wedge_frames;
+/* Sticky: how many times cd_seek_wedge has crossed its threshold since the
+ * last CrashDetectReset().  Counted before the log throttle, so a test can
+ * ask the watchdog directly instead of grepping the log (issue #799). */
+static unsigned cd_seek_wedge_fires;
 
 static unsigned next_heartbeat_frame;
 
@@ -141,6 +183,7 @@ static unsigned last_log_fb_stall;
 static unsigned last_log_cd_seek_wedge;
 static unsigned last_log_gpu_runaway;
 static unsigned last_log_gpu_go_full;
+static unsigned last_log_inframe_blit;
 
 static uint32_t gpu_go_pages[GPU_GO_PAGES_MAX];
 static unsigned gpu_go_page_count;
@@ -172,13 +215,16 @@ static int gpu_pc_valid(uint32_t pc)
 
 static int dsp_pc_valid(uint32_t pc)
 {
-   /* High-byte garbage aliases in this core: GPUReadWord / DSP fetch
-    * and the 68K bus path all do `addr &= 0x00FFFFFF` (gpu.c:331,
-    * jaguar.c m68k_read_memory_*).  $FD012786 fetches from $012786.
-    * Treating that as an escape was a false positive against our own
-    * decode.  DSP has no gpu_runaway twin -- a Defender-style jump
-    * into a data buffer is still invisible here. */
-   pc = pc_canonical(pc);
+   /* Takes the RAW dsp_pc -- deliberately not pc_canonical(), unlike
+    * gpu_pc_valid.  The 24-bit alias argument holds for GPU fetch and the
+    * 68K bus, but DSPExec's own PC-escape bail-out (dsp.c) tests the
+    * unmasked dsp_pc against exactly this predicate and drains the slice
+    * without fetching, so a DSP PC with high-byte garbage executes
+    * nothing: it is an escape by the core's own definition.  Masking hid
+    * Music Demo's HLE runaway to $C1903000 (#853), which an interrupt
+    * kept re-entering, so dsp_wedge never fired either.  DSP still has
+    * no gpu_runaway twin -- a jump into a main-RAM data buffer is
+    * invisible here. */
    if (pc <= MAPPED_CODE_HI) return 1;
    if (dsp_pc_in_local(pc)) return 1;
    return 0;
@@ -345,6 +391,7 @@ void CrashDetectReset(void)
    fb_same_hash_frames = 0;
    last_cd_fifo_drains = 0;
    cd_seek_wedge_frames = 0;
+   cd_seek_wedge_fires = 0;
    next_heartbeat_frame = HEARTBEAT_FRAMES;
    hb_prev_hires_hits = 0;
    hb_prev_hires_miss_value = 0;
@@ -359,6 +406,7 @@ void CrashDetectReset(void)
    last_log_cd_seek_wedge = 0;
    last_log_gpu_runaway = 0;
    last_log_gpu_go_full = 0;
+   last_log_inframe_blit = 0;
    gpu_go_page_count = 0;
 }
 
@@ -387,10 +435,95 @@ void CrashDetectNoteGPUGo(uint32_t pc)
    gpu_go_pages[gpu_go_page_count++] = page;
 }
 
+int CrashDetectBlitIsAbsurd(uint32_t b_count)
+{
+   uint32_t inner = inframe_blit_inner(b_count);
+   uint32_t outer = inframe_blit_outer(b_count);
+
+   /* Compared without forming the product, which would not fit in 32 bits. */
+   return outer > INFRAME_BLIT_PIXELS_MAX / inner;
+}
+
+/* A blit whose first inner loop can never end (issue #800).  The
+ * predicate is the blitter's own (BlitterNeverEnds, src/tom/blitter_mmio.c,
+ * where the INNER.NET derivation lives), so the watchdog, the dispatch
+ * path and the accurate engine cannot drift apart. */
+int CrashDetectBlitNeverEnds(uint32_t b_count, uint32_t dst_flags, uint32_t dst_x)
+{
+   return BlitterNeverEnds(b_count, dst_flags, dst_x);
+}
+
+void CrashDetectNoteBlit(uint32_t b_count, uint32_t b_cmd, uint32_t a1_base,
+                         uint32_t dst_flags, uint32_t dst_x)
+{
+   int never_ends;
+
+   if (!cd_initialized || cd_mode == CRASH_DETECT_OFF)
+      return;
+   never_ends = CrashDetectBlitNeverEnds(b_count, dst_flags, dst_x);
+   if (!never_ends && !CrashDetectBlitIsAbsurd(b_count))
+      return;
+   if (!may_log(&last_log_inframe_blit))
+      return;
+   if (never_ends)
+   {
+      LOG_ERR("[CRASH-DETECT] inframe_hang frame=%u where=blitter b_count=$%08X "
+              "never_ends=1%s dst_flags=$%08X dst_x=%u b_cmd=$%08X a1_base=$%08X "
+              "gpu_pc=$%08X gpu_run=%d dsp_pc=$%08X dsp_run=%d m68k_pc=$%06X "
+              "(phrase-mode blit below 8bpp: the inner counter never "
+              "decrements; the emulated blitter stays hung until reset)\n",
+              frame_no + 1, b_count,
+              BlitterNeverEndsApprox(b_cmd) ? " approx=1" : "",
+              dst_flags, (unsigned)(dst_x & 0xFFFFu),
+              b_cmd, a1_base, pc_canonical(gpu_pc), (int)GPUIsRunning(),
+              pc_canonical(dsp_pc), (int)DSPIsRunning(),
+              (unsigned)(m68k_get_reg(NULL, M68K_REG_PC) & PC_ALIAS_MASK));
+      VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no + 1, b_count, 0, 0, "inframe_hang");
+      return;
+   }
+   LOG_ERR("[CRASH-DETECT] inframe_hang frame=%u where=blitter b_count=$%08X "
+           "pixels=%.0f b_cmd=$%08X a1_base=$%08X gpu_pc=$%08X gpu_run=%d "
+           "dsp_pc=$%08X dsp_run=%d m68k_pc=$%06X (blit runs synchronously; "
+           "the frame may never complete)\n",
+           frame_no + 1, b_count,
+           (double)inframe_blit_inner(b_count)
+              * (double)inframe_blit_outer(b_count),
+           b_cmd, a1_base, pc_canonical(gpu_pc), (int)GPUIsRunning(),
+           pc_canonical(dsp_pc), (int)DSPIsRunning(),
+           (unsigned)(m68k_get_reg(NULL, M68K_REG_PC) & PC_ALIAS_MASK));
+   VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no + 1, b_count, 0, 0, "inframe_hang");
+}
+
 void CrashDetectSetMode(int mode)
 {
    if (mode < CRASH_DETECT_OFF || mode > CRASH_DETECT_VERBOSE) mode = CRASH_DETECT_ON;
    cd_mode = mode;
+}
+
+int CrashDetectCDSeekWedgeFrame(uint32_t seek_starts, uint32_t seek_dones,
+                                uint32_t fifo_drains, uint32_t last_fifo_drains,
+                                int processor_running, uint8_t butch_int,
+                                uint8_t i2s_ctrl)
+{
+   if (seek_starts == 0 || fifo_drains != last_fifo_drains || !processor_running)
+      return 0;
+   /* Shape (a): the seek-complete response never arrived. */
+   if (seek_starts != seek_dones)
+      return 1;
+   /* Shape (b): seeks done, but the game still has a FIFO transfer open
+    * (interrupts armed, FIFO data enabled) and no drain has happened. */
+   return (butch_int & CD_BUTCH_FIFO_XFER_IRQS) == CD_BUTCH_FIFO_XFER_IRQS
+       && (i2s_ctrl & CD_I2S_FIFO_ENABLE) != 0;
+}
+
+unsigned CrashDetectCDSeekWedgeFires(void)
+{
+   return cd_seek_wedge_fires;
+}
+
+unsigned CrashDetectCDSeekWedgeStreak(void)
+{
+   return cd_seek_wedge_frames;
 }
 
 void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
@@ -403,6 +536,8 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
    uint32_t cd_seek_starts;
    uint32_t cd_seek_dones;
    uint32_t cd_fifo_drains;
+   uint8_t  cd_butch_int;
+   uint8_t  cd_i2s_ctrl;
 
    if (!cd_initialized) return;
    if (cd_mode == CRASH_DETECT_OFF) return;
@@ -419,8 +554,11 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
    if (gpu_running && !gpu_pc_valid(cur_gpu_pc))
    {
       if (may_log(&last_log_gpu_escape))
+      {
          LOG_ERR("[CRASH-DETECT] gpu_pc_escape frame=%u pc=$%08X (valid: $0-$E3FFFF or $F03000-$F03FFF)\n",
                  frame_no, cur_gpu_pc);
+         VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cur_gpu_pc, 0, 0, "gpu_pc_escape");
+      }
    }
 
    /* ---- GPU runaway: executing outside local RAM and outside any
@@ -431,16 +569,22 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
        && !gpu_pc_in_start_page(cur_gpu_pc))
    {
       if (may_log(&last_log_gpu_runaway))
+      {
          LOG_ERR("[CRASH-DETECT] gpu_runaway frame=%u pc=$%08X (not local RAM, not a GPU-GO page)\n",
                  frame_no, cur_gpu_pc);
+         VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cur_gpu_pc, 0, 0, "gpu_runaway");
+      }
    }
 
    /* ---- DSP PC escape ---- */
-   if (dsp_running && !dsp_pc_valid(cur_dsp_pc))
+   if (dsp_running && !dsp_pc_valid(dsp_pc))
    {
       if (may_log(&last_log_dsp_escape))
+      {
          LOG_ERR("[CRASH-DETECT] dsp_pc_escape frame=%u pc=$%08X (valid: $0-$E3FFFF or $F1B000-$F1CFFF)\n",
-                 frame_no, cur_dsp_pc);
+                 frame_no, dsp_pc);
+         VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, dsp_pc, 0, 0, "dsp_pc_escape");
+      }
    }
 
    /* ---- GPU wedge: still running, executing NOTHING ----
@@ -454,8 +598,11 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
       gpu_zero_opcode_frames++;
       if (gpu_zero_opcode_frames == WEDGE_FRAMES_GPU
           && may_log(&last_log_gpu_wedge))
+      {
          LOG_WRN("[CRASH-DETECT] gpu_wedge frame=%u pc=$%08X running but 0 opcodes for %u frames\n",
                  frame_no, cur_gpu_pc, WEDGE_FRAMES_GPU);
+         VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cur_gpu_pc, 0, 0, "gpu_wedge");
+      }
    }
    else
    {
@@ -472,8 +619,11 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
       dsp_zero_opcode_frames++;
       if (dsp_zero_opcode_frames == WEDGE_FRAMES_DSP
           && may_log(&last_log_dsp_wedge))
+      {
          LOG_WRN("[CRASH-DETECT] dsp_wedge frame=%u pc=$%08X running but 0 opcodes for %u frames\n",
                  frame_no, cur_dsp_pc, WEDGE_FRAMES_DSP);
+         VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cur_dsp_pc, 0, 0, "dsp_wedge");
+      }
    }
    else
    {
@@ -503,10 +653,13 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
          fb_same_hash_frames++;
          if (fb_same_hash_frames == STALL_FRAMES_FB
              && may_log(&last_log_fb_stall))
+         {
             LOG_WRN("[CRASH-DETECT] video_stall frame=%u fb_hash=$%08X unchanged for %u frames "
                     "gpu_pc=$%08X gpu_run=%d dsp_pc=$%08X dsp_run=%d\n",
                     frame_no, cur_fb_hash, STALL_FRAMES_FB,
                     cur_gpu_pc, gpu_running, cur_dsp_pc, dsp_running);
+            VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cur_fb_hash, 0, 0, "video_stall");
+         }
       }
       else
       {
@@ -516,34 +669,42 @@ void CrashDetectFrameTick(const uint32_t *fb, unsigned w, unsigned h)
 
    /* ---- CD seek wedge: a seek was issued (real-BIOS/BUTCHExec path) but
     * the FIFO drain counter has made no progress for WEDGE_FRAMES_CD_SEEK
-    * frames while a processor is still running. Gated on cd_seek_starts
-    * > 0 so non-CD games (and CD games before their first seek) never
-    * evaluate this at all.
+    * frames while a processor is still running and the drive still owes
+    * data. Gated on cd_seek_starts > 0 so non-CD games (and CD games before
+    * their first seek) never evaluate this at all.
     *
-    * Deliberately broader than "SEEK_START without SEEK_DONE": comparing
-    * fifoDrains instead of seekDones catches both CD seek-wedge shapes
-    * that need telling apart -- (a) the seek-completion response never
-    * arrives (seekDones stays behind seekStarts, so fifoDrains obviously
-    * never advances either), and (b) the seek completes fine but the
-    * FIFO continuation dies afterward (seekDones catches up, fifoDrains
-    * still never advances). Either way, the ring dump below shows which
-    * one happened. */
+    * Catches both CD seek-wedge shapes -- (a) the seek-completion response
+    * never arrives (seekDones stays behind seekStarts), and (b) the seek
+    * completes but the FIFO continuation dies afterward while the game
+    * still has the transfer open. A finished transfer (the game cleared
+    * BUTCH bit 0 or I2CNTRL bit 2) is not counted; see
+    * CrashDetectCDSeekWedgeFrame(). The ring dump below shows which shape
+    * happened. */
    if (bootConfig.isCDGame)
    {
       CDROMDiagGetSeekWedgeState(&cd_seek_starts, &cd_seek_dones, &cd_fifo_drains);
+      cd_butch_int = CDROMDiagGetButchIntCtrl();
+      cd_i2s_ctrl  = CDROMDiagGetI2SCtrl();
 
-      if (cd_seek_starts > 0 && cd_fifo_drains == last_cd_fifo_drains
-          && (gpu_running || dsp_running))
+      if (CrashDetectCDSeekWedgeFrame(cd_seek_starts, cd_seek_dones,
+                                      cd_fifo_drains, last_cd_fifo_drains,
+                                      gpu_running || dsp_running,
+                                      cd_butch_int, cd_i2s_ctrl))
       {
          cd_seek_wedge_frames++;
+         if (cd_seek_wedge_frames == WEDGE_FRAMES_CD_SEEK)
+            cd_seek_wedge_fires++;
          if (cd_seek_wedge_frames == WEDGE_FRAMES_CD_SEEK
              && may_log(&last_log_cd_seek_wedge))
          {
             LOG_WRN("[CRASH-DETECT] cd_seek_wedge frame=%u seek_starts=%u seek_dones=%u "
-                    "fifo_drains=%u unchanged for %u frames gpu_pc=$%08X gpu_run=%d "
-                    "dsp_pc=$%08X dsp_run=%d\n",
+                    "fifo_drains=%u unchanged for %u frames butch_int=$%02X i2s_ctrl=$%02X gpu_pc=$%08X "
+                    "gpu_run=%d dsp_pc=$%08X dsp_run=%d\n",
                     frame_no, cd_seek_starts, cd_seek_dones, cd_fifo_drains,
-                    WEDGE_FRAMES_CD_SEEK, cur_gpu_pc, gpu_running, cur_dsp_pc, dsp_running);
+                    WEDGE_FRAMES_CD_SEEK, (unsigned)cd_butch_int,
+                    (unsigned)cd_i2s_ctrl, cur_gpu_pc,
+                    gpu_running, cur_dsp_pc, dsp_running);
+            VJExtEmit(VJ_EVT_CRASH_WATCHDOG, frame_no, cd_seek_starts, cd_seek_dones, 0, "cd_seek_wedge");
             CDTraceDump();
          }
       }

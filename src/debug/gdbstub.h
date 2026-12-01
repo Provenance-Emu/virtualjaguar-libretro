@@ -99,8 +99,9 @@ struct GDBTargetOps
    /* qXfer:features:read target: return a pointer to a static,
     * NUL-terminated XML blob (annex is ignored -- each target has
     * exactly one description) and its length. NULL (xmlLen set to 0)
-    * means "this target has no custom description" (thread 1 / 68K: GDB
-    * already knows the m68k architecture natively). */
+    * means "this target has no custom description". The 68K falls back
+    * to the engine's built-in m68k description (GDBTarget68KXML), which
+    * is what stock gdb connects with. */
    const char * (*targetXML)(void *user, int *xmlLen);
 
    /* qRcmd ("monitor ..."), cmd already hex-decoded and NUL-terminated.
@@ -109,11 +110,32 @@ struct GDBTargetOps
    int (*monitorCmd)(void *user, const char *cmd, char *out, int outMax);
 };
 
+/* Largest monitor (qRcmd) reply the engine will buffer. Long output goes
+ * to the client as a run of 'O' console packets of GDB_MONITOR_CHUNK
+ * bytes of text each, then a final "OK" -- the standard qRcmd shape, so
+ * stock gdb prints it all. */
+#define GDB_MONITOR_MAX    16384
+#define GDB_MONITOR_CHUNK  1024
+
+/* Set in GDBSession.detachRequested by D / vKill / k. 1 = the reply
+ * (OK) goes out, then the session ends; 2 = ('k') the session ends with
+ * no reply at all. The transport owner (gdbtarget.c) acts on it. */
+#define GDB_END_REPLY    1
+#define GDB_END_NOREPLY  2
+
 struct GDBSession
 {
    const struct GDBTargetOps *ops[GDB_NUM_TARGETS];
    void *user[GDB_NUM_TARGETS];
    int noAckMode;
+   /* D / vKill / k: end the debug session. Cleared by the transport
+    * after it has sent the reply and torn the session down. */
+   int detachRequested;
+   /* Optional out-of-band sender for 'O' console packets (monitor
+    * output). NULL (tests, or a transport that cannot) falls back to a
+    * single hex reply truncated to fit. payload is NOT framed. */
+   int (*sendPacket)(void *ctx, const char *payload, int len);
+   void *sendCtx;
    /* Hg/Hc thread selection, RSP thread numbers (1-based); 0 means
     * "any"/unset and is treated as thread 1. */
    int threadG;
@@ -122,6 +144,11 @@ struct GDBSession
 
 void GDBSessionInit(struct GDBSession *s, const struct GDBTargetOps *ops68k,
                     void *user68k);
+
+/* The 68K target description served for qXfer:features:read:target.xml
+ * (a register-accurate m68k-core description matching the 'g' layout).
+ * Lives in the engine so test_gdbstub_proto checks the real text. */
+const char *GDBTarget68KXML(int *xmlLen);
 
 /* Registers (or clears, with ops==NULL) the ops/user pair for one
  * non-68K target. Safe to call before any packet is processed. */
@@ -192,10 +219,11 @@ void GDBHalt(int target, int reason, unsigned int pc);
  * (m68k_read/write_memory_{8,16,32}), guarded there by "if (bpmActive)"
  * -- bpmActive/bpmAddress1 (src/core/jaguar.c) are owned exclusively by
  * this module; nothing else in the tree ever sets them. isWrite is 1 for
- * a write access, 0 for a read. A no-op unless the single armed
- * watchpoint's kind (write/read/access) matches and the address matches.
+ * a write access, 0 for a read; size is the access width in bytes (1, 2
+ * or 4). A no-op unless the single armed watchpoint's kind (write/read/
+ * access) matches and the access overlaps the watched range.
  */
-void GDBMemWatchHit(unsigned int address, int isWrite);
+void GDBMemWatchHit(unsigned int address, unsigned int size, int isWrite);
 
 /* Disarms every breakpoint/watchpoint/step and resets thread/halt state
  * -- including ack mode, which RSP requires every new connection to
@@ -207,6 +235,33 @@ void GDBTargetResetState(void);
 /* Called once, right after GDBSockOpen() succeeds: builds the session
  * and registers all three targets' ops, then resets armed state. */
 void GDBTargetOpen(void);
+
+/*
+ * The app's debug interface (src/debug/vjdebug.c) rides the same halt
+ * machinery without a socket.  All of these are called from vjdebug.c on
+ * the emulation thread.
+ */
+struct vj_debug_host;
+/* The host whose halt_pump GDBHalt() calls while parked; NULL = none. */
+void GDBTargetSetDebugHost(const struct vj_debug_host *h);
+const struct vj_debug_host *GDBTargetGetDebugHost(void);
+/* Initialises the breakpoint tables without opening a socket (idempotent
+ * until GDBTargetClose()). */
+void GDBTargetEnsureTables(void);
+/* Execution breakpoints, one target at a time. 0 = ok, -2 = table full. */
+int  GDBTargetBreakSet(int target, unsigned int addr);
+int  GDBTargetBreakClear(int target, unsigned int addr);
+/* Halt on that target's very next instruction. */
+void GDBTargetHaltNext(int target);
+/* The target parked in GDBHalt() (and why, as GDB_STOP_*), or -1. */
+int  GDBTargetHaltedTarget(void);
+int  GDBTargetHaltReason(void);
+/* The single memory watchpoint (68000 bus accesses only), for the app's
+ * debug interface: `len` bytes from `addr`, `mask` bit0 = write, bit1 =
+ * read. 0 = ok, -2 = the slot is armed at a different address (a gdb
+ * client's), -1 = bad arguments. Clear is idempotent. */
+int  GDBTargetWatchSet(unsigned int addr, unsigned int len, int mask);
+void GDBTargetWatchClear(void);
 
 /* Called on content unload/deinit (or a bind failure that leaves the
  * stub disabled for this session): resets all Jaguar-side state. Does
@@ -256,6 +311,9 @@ int  GDBSockGetBindMode(void);
 int GDBSockOpen(int port);
 void GDBSockClose(void);
 int GDBSockPoll(void);
+/* Closes the connected client only; the listener stays up so the next
+ * `target remote` is accepted (D / vKill / k). */
+void GDBSockDropClient(void);
 int GDBSockRecv(char *buf, int max);
 int GDBSockSend(const char *buf, int len);
 /* True iff a client is currently connected (accept()ed, not yet

@@ -1,138 +1,184 @@
 name: C/C++ CI
 
 on:
+  # No `develop` in the push list: every change reaches develop through a PR that
+  # already ran this workflow, so re-running it per merge mostly duplicated the PR
+  # run.  (Tests do not re-run on the merged tip; release.yml still compiles every
+  # develop tip for the nightly.)  To re-run on develop by hand, use
+  # workflow_dispatch with the branch picker on develop.
   push:
-    branches: [ master, develop ]
+    branches: [ master ]
   pull_request:
     branches: [ develop, master ]
+    # A PR that changes only docs builds nothing and tests nothing, so it runs
+    # none of this.  docs/cd-boot-matrix.md's format check lives in pages.yml,
+    # which has its own filter.  A release PR always carries code; to run this
+    # on a docs-only PR anyway, use workflow_dispatch on its branch.
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
   workflow_dispatch:
 
 # Cancel in-progress runs when a new commit lands on the same PR.
-# Pushes to master/develop run to completion (no cancellation) so we
-# always have a green-or-red record on the integration branches.
+# Pushes to master run to completion (no cancellation) so we always have a
+# green-or-red record on the release branch.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
+  core-plan:
+    name: Production core routing and safety tests
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    outputs:
+      reuse: ${{ steps.plan.outputs.reuse }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Ensure the workflow contract parser is available
+        run: |
+          if ! command -v ruby >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ruby
+          fi
+      - name: Verify compiler, SDK and production ABI contracts
+        run: ruby .github/scripts/tests/core-workflow-contract.rb
+      - run: node --test .github/scripts/tests/release-packages.test.cjs .github/scripts/tests/release-cores.test.cjs .github/scripts/tests/temp-linux-routing.test.cjs
+      - id: plan
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { planCores } = require('./.github/scripts/release-cores.cjs');
+            await planCores({ github, context, core });
+
+  core-reuse:
+    name: Verify and retain shared production cores
+    needs: [core-plan]
+    if: needs.core-plan.outputs.reuse == 'true'
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
+    timeout-minutes: 360
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Require all exact-head production jobs and artifacts
+        id: verify
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { waitForCores } = require('./.github/scripts/release-cores.cjs');
+            await waitForCores({ github, context, core });
+      - name: Download the unstripped production intermediates
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.verify.outputs.run_id }}
+          pattern: ci-core-*
+          path: shared-cores
+      - name: Verify exact commit, production ABI and binary checksums
+        env:
+          CORE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node -e 'require("./.github/scripts/release-cores.cjs").verifyDownloads("shared-cores", process.env.CORE_HEAD_SHA)'
+      - name: Retain macOS x86_64 (Clang, cross) artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'macOS x86_64 (Clang, cross)'
+          path: shared-cores/ci-core-macos-x86_64/virtualjaguar_libretro.dylib
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Emscripten (WASM) artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Emscripten (WASM)'
+          path: shared-cores/ci-core-emscripten-wasm/virtualjaguar_libretro_emscripten.bc
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Android arm64-v8a artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Android arm64-v8a'
+          path: shared-cores/ci-core-android-arm64-v8a/libretro.so
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Android armeabi-v7a artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Android armeabi-v7a'
+          path: shared-cores/ci-core-android-armeabi-v7a/libretro.so
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Android x86_64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Android x86_64'
+          path: shared-cores/ci-core-android-x86_64/libretro.so
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Android x86 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Android x86'
+          path: shared-cores/ci-core-android-x86/libretro.so
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain iOS arm64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'iOS arm64'
+          path: shared-cores/ci-core-ios-arm64/virtualjaguar_libretro_ios.dylib
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain tvOS arm64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'tvOS arm64'
+          path: shared-cores/ci-core-tvos-arm64/virtualjaguar_libretro_tvos.dylib
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain PS Vita artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'PS Vita'
+          path: shared-cores/ci-core-vita/virtualjaguar_libretro_vita.a
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain Nintendo Switch artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: 'Nintendo Switch'
+          path: shared-cores/ci-core-switch/virtualjaguar_libretro_libnx.a
+          if-no-files-found: error
+          overwrite: true
+
   build:
+    needs: [core-plan]
     strategy:
       fail-fast: false
       matrix:
-        config:
-          # Linux
-          - displayTargetName: 'Linux x86_64 (GCC)'
-            artifact: 'virtualjaguar_libretro.so'
-            os: ubuntu-latest
-            cc: 'gcc'
-            cxx: 'g++'
-
-          - displayTargetName: 'Linux x86_64 (Clang)'
-            artifact: 'virtualjaguar_libretro.so'
-            os: ubuntu-latest
-            cc: 'clang'
-            cxx: 'clang++'
-
-          - displayTargetName: 'Linux aarch64'
-            artifact: 'virtualjaguar_libretro.so'
-            os: ubuntu-24.04-arm
-            cc: 'gcc'
-            cxx: 'g++'
-
-          - displayTargetName: 'Linux i686'
-            artifact: 'virtualjaguar_libretro.so'
-            os: ubuntu-latest
-            cc: 'gcc -m32'
-            cxx: 'g++ -m32'
-            multilib: true
-
-          # macOS
-          - displayTargetName: 'macOS arm64 (Clang)'
-            artifact: 'virtualjaguar_libretro.dylib'
-            os: macos-latest
-            cc: 'clang'
-            cxx: 'clang++'
-
-          # Cross-compiled from macos-latest (arm64) -- avoids the
-          # scarce macos-13 Intel runner pool.  See release.yml for
-          # rationale.
-          - displayTargetName: 'macOS x86_64 (Clang, cross)'
-            artifact: 'virtualjaguar_libretro.dylib'
-            os: macos-latest
-            cc: 'clang -arch x86_64'
-            cxx: 'clang++ -arch x86_64'
-            make_extra: 'BLITTER_SIMD=sse2'
-            cross: true
-
-          # Windows (MinGW)
-          - displayTargetName: 'Windows x86_64 (MSYS2)'
-            artifact: 'virtualjaguar_libretro.dll'
-            os: windows-latest
-            cc: 'gcc'
-            cxx: 'g++'
-            shell: 'msys2 {0}'
-            msystem: 'MINGW64'
-            msys2_packages: 'mingw-w64-x86_64-gcc make'
-
-          - displayTargetName: 'Windows i686 (MSYS2)'
-            artifact: 'virtualjaguar_libretro.dll'
-            os: windows-latest
-            cc: 'gcc'
-            cxx: 'g++'
-            shell: 'msys2 {0}'
-            msystem: 'MINGW32'
-            msys2_packages: 'mingw-w64-i686-gcc make'
-
-          # Emscripten (WebAssembly)
-          - displayTargetName: 'Emscripten (WASM)'
-            artifact: 'virtualjaguar_libretro_emscripten.bc'
-            os: ubuntu-latest
-            emscripten: true
-
-          # Android NDK
-          - displayTargetName: 'Android arm64-v8a'
-            artifact: 'libs/arm64-v8a/libretro.so'
-            os: ubuntu-latest
-            android: true
-            android_abi: 'arm64-v8a'
-            android_simd: 'neon'
-
-          - displayTargetName: 'Android armeabi-v7a'
-            artifact: 'libs/armeabi-v7a/libretro.so'
-            os: ubuntu-latest
-            android: true
-            android_abi: 'armeabi-v7a'
-            android_simd: 'neon'
-
-          - displayTargetName: 'Android x86_64'
-            artifact: 'libs/x86_64/libretro.so'
-            os: ubuntu-latest
-            android: true
-            android_abi: 'x86_64'
-            android_simd: 'sse2'
-
-          - displayTargetName: 'Android x86'
-            artifact: 'libs/x86/libretro.so'
-            os: ubuntu-latest
-            android: true
-            android_abi: 'x86'
-            android_simd: 'sse2'
-
-          # iOS / tvOS
-          - displayTargetName: 'iOS arm64'
-            artifact: 'virtualjaguar_libretro_ios.dylib'
-            os: macos-latest
-            make_platform: 'ios-arm64'
-            cross: true
-
-          - displayTargetName: 'tvOS arm64'
-            artifact: 'virtualjaguar_libretro_tvos.dylib'
-            os: macos-latest
-            make_platform: 'tvos-arm64'
-            cross: true
+        config: ${{ fromJSON(needs.core-plan.outputs.matrix) }}
 
     name: build-${{ matrix.config.displayTargetName }}
-    runs-on: ${{ matrix.config.os }}
+    env:
+      # Compile-only rows match Release's production configuration; native test mode switches stay unchanged.
+      RELEASE_DEBUG_INFO: ${{ matrix.config.release_platform && '1' || '0' }}
+    # Mac Studio self-hosted runner for macOS rows on trusted events only (push,
+    # schedule, dispatch, same-repo PR); fork PRs always get the hosted runner.
+    # Kill switch: repository variable VJ_STUDIO_RUNNER=off.  See docs/agent/github.md.
+    runs-on: ${{ matrix.config.os == 'ubuntu-latest' && github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || matrix.config.os == 'macos-latest' && vars.VJ_STUDIO_RUNNER != 'off' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","studio","vj"]') || matrix.config.os }}
 
     defaults:
       run:
@@ -141,15 +187,29 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # checkpoint plumbing begin
+    - name: Restore successful tests
+      id: checkpoint
+      uses: ./.github/actions/reuse-checkpoint
+      with:
+        mode: restore
+        lane: core-tests-${{ matrix.config.displayTargetName }}
+        workflow-job: .github/workflows/c-cpp.yml#build
+        configuration: ${{ toJSON(matrix.config) }}-${{ vars.CI_CHECKPOINT_EPOCH }}-${{ secrets.VJ_ROM_GH_REPO != '' || secrets.VJ_ROM_ENDPOINT != '' }}
+        profile: c-cpp-build
+        matrix: ${{ toJSON(matrix) }}
+        paths: |
+          .ci-native-artifact
+    # checkpoint plumbing end
     - name: Install multilib
-      if: matrix.config.multilib
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.multilib) }}
       run: |
         sudo dpkg --add-architecture i386
         sudo apt-get update
         sudo apt-get install -y gcc-multilib g++-multilib
 
     - name: Set up MSYS2
-      if: runner.os == 'Windows'
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (runner.os == 'Windows') }}
       uses: msys2/setup-msys2@v2
       with:
         msystem: ${{ matrix.config.msystem || 'MINGW64' }}
@@ -157,73 +217,37 @@ jobs:
         install: ${{ matrix.config.msys2_packages || 'mingw-w64-x86_64-gcc make' }}
 
     - name: Set up Emscripten
-      if: matrix.config.emscripten
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.emscripten) }}
       uses: mymindstorm/setup-emsdk@v16
 
     - name: Set up Android NDK
-      if: matrix.config.android
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.android) }}
       uses: nttld/setup-ndk@v1
       id: setup-ndk
       with:
         ndk-version: r26d
 
     - name: Build
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.make_platform }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.make_platform) }}
       run: make -j4 CC="${{ matrix.config.cc }}" CXX="${{ matrix.config.cxx }}" ${{ matrix.config.make_extra || '' }}
 
     - name: Build (platform)
-      if: matrix.config.make_platform
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.make_platform) }}
       run: make -j4 platform=${{ matrix.config.make_platform }}
 
     - name: Build (Emscripten)
-      if: matrix.config.emscripten
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.emscripten) }}
       run: emmake make -j4 platform=emscripten
 
     - name: Build (Android NDK)
-      if: matrix.config.android
-      run: |
-        # ndk-build uses jni/Android.mk (not the project Makefile),
-        # so the parse-time version.h regen in Makefile doesn't run.
-        bash scripts/gen-version-h.sh
-
-        NDK="${{ steps.setup-ndk.outputs.ndk-path }}"
-        ABI="${{ matrix.config.android_abi }}"
-        SIMD="${{ matrix.config.android_simd }}"
-        UPPER=$(echo "$SIMD" | tr '[:lower:]' '[:upper:]')
-
-        # Dry run first, while nothing is built, so make actually prints
-        # the compile lines. blitter.c MUST carry -DBLITTER_SIMD_<ARCH>:
-        # without it blitter.c inlines the scalar ops and still links
-        # happily against the neon/sse2 vtable, so a missing define is a
-        # silent slow path that no build failure would reveal.
-        "$NDK/ndk-build" APP_ABI="$ABI" -n > ndk-dry.log 2>&1
-        BLIT_LINES=$(grep -c '[/ ]blitter\.c' ndk-dry.log || true)
-        if [ "$BLIT_LINES" = "0" ]; then
-          echo "::error::ndk-build -n printed no compile line for blitter.c; this check needs rework"
-          exit 1
-        fi
-        if ! grep '[/ ]blitter\.c' ndk-dry.log | grep -q -- "-DBLITTER_SIMD_${UPPER}"; then
-          echo "::error::blitter.c is not compiled with -DBLITTER_SIMD_${UPPER} on ${ABI}"
-          grep '[/ ]blitter\.c' ndk-dry.log | head -3
-          exit 1
-        fi
-        echo "==> ${ABI}: blitter.c carries -DBLITTER_SIMD_${UPPER}"
-
-        "$NDK/ndk-build" APP_ABI="$ABI" -j4
-
-        # And the arch .c that define has to agree with.
-        FOUND=$(find "obj/local/$ABI" -name 'blitter_simd_*.o' -exec basename {} \; | sort | tr '\n' ' ')
-        if [ "$FOUND" != "blitter_simd_${SIMD}.o " ]; then
-          echo "::error::expected blitter_simd_${SIMD}.o on ${ABI}, found: ${FOUND:-<none>}"
-          exit 1
-        fi
-        echo "==> ${ABI}: built ${FOUND}"
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (matrix.config.android) }}
+      run: bash scripts/build-ndk-ci.sh "${{ steps.setup-ndk.outputs.ndk-path }}" "${{ matrix.config.android_abi }}" "${{ matrix.config.android_simd }}"
 
     # Mach-O symbol gating: production builds must export retro_* only.
     # Runs before the test step (which would relink with TEST_EXPORTS=1
     # and widen the symbol set).
     - name: Verify Mach-O symbol gating (production)
-      if: ${{ runner.os == 'macOS' && !matrix.config.emscripten && !matrix.config.android }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (runner.os == 'macOS' && !matrix.config.emscripten && !matrix.config.android) }}
       run: |
         LEAKS=$(nm -gU "${{ matrix.config.artifact }}" | grep -v ' _retro_' || true)
         if [ -n "$LEAKS" ]; then
@@ -244,7 +268,7 @@ jobs:
     # the step is best-effort there and `make test` falls back to skipping,
     # exactly as it does today.
     - name: Cache Tier-1 ROMs
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       uses: actions/cache@v6
       with:
         path: test/roms/tier1
@@ -252,7 +276,7 @@ jobs:
 
     - name: Fetch Tier-1 ROMs
       id: roms
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       continue-on-error: true
       env:
         # Two backends; rom-store.sh picks whichever is configured (GitHub
@@ -288,7 +312,7 @@ jobs:
 
     # Host/native toolchains only — skips cross-compile rows (e.g. aarch64 on x86 runner).
     - name: Run cheat engine unit tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       env:
         # Only set when the fetch actually produced a verified tree. Pointing
         # this at an empty directory would make find-rom.sh miss everything
@@ -299,7 +323,7 @@ jobs:
     # Standalone libchdr + committed fixtures. No core dlopen, so this
     # also runs on Windows MSYS2 where `make test` is skipped.
     - name: CHD fixture unit tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross) }}
       run: |
         # Compile with $CC directly. `make` of these targets after `make test`
         # flips the ABI stamp and deletes the core library.
@@ -321,10 +345,17 @@ jobs:
             exit "$rc"
           fi
         fi
+        # exit 2 = virtual pregaps present (a warning, still a valid CHD).
+        rc=0
+        ./tools/jagcd/jagcd-chd-check test/roms/synth_jagcd_vpregap.chd >/dev/null || rc=$?
+        if [ "$rc" -ne 2 ]; then
+          echo "jagcd-chd-check: expected exit 2 on synth_jagcd_vpregap.chd, got $rc"
+          exit 1
+        fi
         ./test/test_chd_unit
 
     - name: Run SIMD blitter tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross) }}
       run: |
         ARCH=$(uname -m)
         CC="${{ matrix.config.cc }}"
@@ -358,7 +389,7 @@ jobs:
         ./test_dsp_mac40
 
     - name: Run memory map test
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: |
         CC="${{ matrix.config.cc }}"
         if [ "$(uname)" = "Linux" ]; then
@@ -370,7 +401,7 @@ jobs:
         ./test/tools/test_memory_map ./${{ matrix.config.artifact }}
 
     - name: Run DSP instruction set tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: |
         CC="${{ matrix.config.cc }}"
         if [ "$(uname)" = "Linux" ]; then LDFLAGS="-ldl"; else LDFLAGS=""; fi
@@ -380,7 +411,7 @@ jobs:
         ./test/test_dsp_unit
 
     - name: Run GPU instruction set tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: |
         CC="${{ matrix.config.cc }}"
         if [ "$(uname)" = "Linux" ]; then LDFLAGS="-ldl"; else LDFLAGS=""; fi
@@ -391,7 +422,7 @@ jobs:
         ./test/test_op_gpu_object ./${{ matrix.config.artifact }}
 
     - name: Run 68K instruction set tests
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: |
         CC="${{ matrix.config.cc }}"
         if [ "$(uname)" = "Linux" ]; then LDFLAGS="-ldl"; else LDFLAGS=""; fi
@@ -399,38 +430,47 @@ jobs:
         ./test/test_m68k_ops
 
     - name: Run EEPROM lifecycle test
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: |
         CC="${{ matrix.config.cc }}"
         if [ "$(uname)" = "Linux" ]; then LDFLAGS="-ldl"; else LDFLAGS=""; fi
         INCFLAGS="-I. -Isrc -Isrc/core -Isrc/tom -Isrc/jerry -Ilibretro-common/include"
-        $CC -O2 -Wall -o /tmp/gen_eeprom_test_rom test/tools/gen_eeprom_test_rom.c
-        /tmp/gen_eeprom_test_rom /tmp/eeprom_lifecycle_test.j64
+        $CC -O2 -Wall -o "$RUNNER_TEMP/gen_eeprom_test_rom" test/tools/gen_eeprom_test_rom.c
+        "$RUNNER_TEMP/gen_eeprom_test_rom" "$RUNNER_TEMP/eeprom_lifecycle_test.j64"
         $CC -O2 -Wall -std=c99 $INCFLAGS \
           -o test/test_eeprom_lifecycle test/test_eeprom_lifecycle.c \
           test/harness/harness.c $LDFLAGS -lm
-        ./test/test_eeprom_lifecycle ./${{ matrix.config.artifact }} /tmp/eeprom_lifecycle_test.j64
+        ./test/test_eeprom_lifecycle ./${{ matrix.config.artifact }} "$RUNNER_TEMP/eeprom_lifecycle_test.j64"
 
     - name: Cache pinned rcheevos E2E build
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       uses: actions/cache@v6
       with:
         path: build/rcheevos-static
         key: rcheevos-e2e-fd57e900-${{ runner.os }}-${{ matrix.config.cc }}-${{ matrix.config.displayTargetName }}
 
     - name: RetroAchievements rc_libretro E2E test
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       env:
         # Immutable pin (rcheevos v12.3.0); tarball via .../archive/${SHA}.tar.gz
         RCHEEVOS_REF: fd57e900758a9e3de343e7b0316b8a6059dce228
         CC: ${{ matrix.config.cc }}
       run: bash test/tools/test_rcheevos_e2e.sh ./${{ matrix.config.artifact }}
 
+    # checkpoint plumbing begin
+    - name: Retain tested binary for the checkpoint
+      if: ${{ success() && steps.checkpoint.outputs.hit != 'true' }}
+      shell: bash
+      run: |
+        mkdir -p .ci-native-artifact
+        command cp -f '${{ matrix.config.artifact }}' .ci-native-artifact/
+    # checkpoint plumbing end
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:
         name: ${{ matrix.config.displayTargetName }}
-        path: ${{ matrix.config.artifact }}
+        path: .ci-native-artifact/
+        include-hidden-files: true
         if-no-files-found: error
 
     # TEST_EXPORTS=1 -> production mode switch.  TEST_EXPORTS adds
@@ -442,12 +482,30 @@ jobs:
     # from the flush list).  Runs last so it cannot hand a production-ABI
     # library to the dlsym-based steps or to the uploaded artifact.
     - name: Verify TEST_EXPORTS -> production mode switch relinks
-      if: ${{ !matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows' }}
+      if: ${{ steps.checkpoint.outputs.hit != 'true' && (!matrix.config.emscripten && !matrix.config.android && !matrix.config.cross && runner.os != 'Windows') }}
       run: make -j4 CC="${{ matrix.config.cc }}" CXX="${{ matrix.config.cxx }}" ${{ matrix.config.make_extra || '' }}
 
-  duplicated-lists-in-sync:
-    name: duplicated lists in sync
-    runs-on: ubuntu-latest
+    # checkpoint plumbing begin
+    - name: Save successful tests
+      if: ${{ success() && steps.checkpoint.outputs.hit != 'true' }}
+      uses: ./.github/actions/reuse-checkpoint
+      with:
+        mode: save
+        lane: core-tests-${{ matrix.config.displayTargetName }}
+        workflow-job: .github/workflows/c-cpp.yml#build
+        configuration: ${{ toJSON(matrix.config) }}-${{ vars.CI_CHECKPOINT_EPOCH }}-${{ secrets.VJ_ROM_GH_REPO != '' || secrets.VJ_ROM_ENDPOINT != '' }}
+        profile: c-cpp-build
+        matrix: ${{ toJSON(matrix) }}
+        paths: |
+          .ci-native-artifact
+    # checkpoint plumbing end
+
+  # Independent lightweight checks share one checkout and runner allocation.
+  # !cancelled() keeps later checks running after a failure; any failure still fails the job.
+
+  source-validation:
+    name: Source validation (lists, EditorConfig, cppcheck, C89)
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     steps:
     - uses: actions/checkout@v7
 
@@ -464,6 +522,7 @@ jobs:
     # correct.  version-bump.yml updates both files on a release bump; this
     # catches a hand edit that touched only one.
     - name: CORE_BASE_VERSION matches the Makefile
+      if: ${{ !cancelled() }}
       run: |
         set -euo pipefail
         mk=$(sed -n 's/^CORE_BASE_VERSION[[:space:]]*:*=[[:space:]]*\(.*\)/\1/p' Makefile | head -1)
@@ -482,6 +541,7 @@ jobs:
     # wrapper kept its own copy of this list and drifted by 27 files over seven
     # releases -- this is that lesson turned into a build failure.
     - name: Package.swift sources match Makefile.common
+      if: ${{ !cancelled() }}
       run: sh scripts/check-package-sources.sh
 
     # Same posture for the msvc-check job's inline source list, which rots the
@@ -489,11 +549,89 @@ jobs:
     # header on two jobs while ~35 others stay green (issue #679, and PR #662
     # is the case in point).
     - name: MSVC job sources match Makefile.common
+      if: ${{ !cancelled() }}
       run: sh scripts/check-msvc-sources.sh
+
+
+    - name: Install editorconfig-checker
+      if: ${{ !cancelled() }}
+      run: |
+        VERSION=v3.0.3
+        curl -fsSL "https://github.com/editorconfig-checker/editorconfig-checker/releases/download/${VERSION}/ec-linux-amd64.tar.gz" \
+          | tar -xz -C /tmp
+        sudo install -m 0755 /tmp/bin/ec-linux-amd64 /usr/local/bin/ec
+
+    - name: Run editorconfig-checker
+      if: ${{ !cancelled() }}
+      run: ec -verbose
+
+
+    - name: Install cppcheck
+      if: ${{ !cancelled() }}
+      run: sudo apt-get update && sudo apt-get install -y cppcheck
+
+    - name: Run cppcheck
+      if: ${{ !cancelled() }}
+      run: |
+        # Scan in-tree sources only.  src/m68000 is machine-generated
+        # UAE 68K, src/bios/jag*.c are bin2c hex tables, and
+        # libretro-common is a vendored subtree -- all excluded.
+        #
+        # Suppressions live in cppcheck-suppressions.txt with rationale.
+        # cppcheck 2.13 (Ubuntu 24.04) doesn't accept comment lines in
+        # the suppressions file; strip them before passing.
+        bash scripts/gen-version-h.sh
+        # POSIX character class -- not GNU grep's \s extension.
+        grep -vE '^[[:space:]]*(#|$)' cppcheck-suppressions.txt > /tmp/cppcheck-suppressions.txt
+        cppcheck \
+          --enable=warning,performance,portability \
+          --suppress=missingIncludeSystem \
+          --suppress=unusedFunction \
+          --suppressions-list=/tmp/cppcheck-suppressions.txt \
+          --error-exitcode=1 \
+          -i src/m68000 -i src/bios -i libretro-common \
+          -I src -I src/core -I src/tom -I src/jerry -I src/cd \
+          -I src/bios -I src/m68000 -I libretro-common/include \
+          -DINLINE=inline -D__LIBRETRO__ \
+          --quiet \
+          src/ libretro.c
+
+
+    - name: Check for declaration-after-statement
+      if: ${{ !cancelled() }}
+      run: |
+        echo "==> Checking C89 compliance (catches MSVC C89 errors)..."
+        scripts/c89-lint.sh
+
+    - name: Verify .info display_version matches Makefile
+      if: ${{ !cancelled() }}
+      run: bash scripts/check-info-version.sh
+
+    - name: Check for stdbool.h usage (use boolean.h instead)
+      if: ${{ !cancelled() }}
+      run: |
+        echo "==> Checking for direct stdbool.h includes..."
+        FAILED=0
+        for f in libretro.c $(git ls-files 'src/**/*.c' 'src/**/*.h'); do
+          case "$f" in
+            src/core/boolean.h) continue ;;
+          esac
+          if grep -n '#include.*<stdbool\.h>' "$f" 2>/dev/null; then
+            echo "::error file=$f::Use <boolean.h> instead of <stdbool.h> (MSVC 2005/2010 compat)"
+            FAILED=1
+          fi
+        done
+        if [ "$FAILED" = "1" ]; then
+          exit 1
+        fi
+        echo "==> No direct stdbool.h includes found"
 
   spm-build:
     name: SwiftPM build (macOS arm64)
-    runs-on: macos-latest
+    # Mac Studio self-hosted runner for macOS rows on trusted events only (push,
+    # schedule, dispatch, same-repo PR); fork PRs always get the hosted runner.
+    # Kill switch: repository variable VJ_STUDIO_RUNNER=off.  See docs/agent/github.md.
+    runs-on: ${{ vars.VJ_STUDIO_RUNNER != 'off' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","studio","vj"]') || 'macos-latest' }}
     steps:
     - uses: actions/checkout@v7
 
@@ -554,13 +692,15 @@ jobs:
     - name: exactly one SIMD vtable, and it is not the scalar one
       run: |
         set -euo pipefail
-        B=$(find .build -type d -name 'virtualjaguar.build' | head -1)
-        [ -n "$B" ] || { echo "could not locate the build directory"; exit 1; }
+        # Layout-independent: Xcode 26's SwiftPM build system keeps objects under
+        # .build/out/Intermediates.noindex/.../Objects-normal/arm64/blitter_simd_<a>.o,
+        # older SwiftPM under .build/<triple>/debug/virtualjaguar.build/.../<a>.c.o.
+        # Find each object by name and fail loudly if one of the three is missing.
         total=0
         for a in neon sse2 scalar; do
-          o="$B/src/tom/blitter_simd_$a.c.o"
-          n=0
-          [ -f "$o" ] && n=$(nm "$o" | grep -c '_blitter_simd_ops' || true)
+          o=$(find .build -type f \( -name "blitter_simd_$a.o" -o -name "blitter_simd_$a.c.o" \) | head -1)
+          [ -n "$o" ] || { echo "could not locate blitter_simd_$a object under .build"; exit 1; }
+          n=$(nm "$o" | grep -c '_blitter_simd_ops' || true)
           echo "  blitter_simd_$a: $n"
           total=$((total + n))
         done
@@ -609,7 +749,7 @@ jobs:
           src\cd\cdintf.c src\cd\cdrom.c src\core\crc32.c src\core\biosdb.c src\core\event.c ^
           src\jerry\eeprom.c src\core\filedb.c src\jerry\joystick.c src\core\settings.c ^
           src\core\memtrack.c src\core\vjag_memory.c src\core\cheat.c ^
-          src\core\universalhdr.c src\jerry\wavetable.c src\jerry\voicemodem.c ^
+          src\core\universalhdr.c src\jerry\wavetable.c src\jerry\voicemodem.c src\core\vj_frontend_ext.c src\debug\vjdebug.c ^
           src\bios\jagbios.c ^
           src\bios\jagbios_m.c ^
           src\bios\jagcdbios.c src\bios\jagdevcdbios.c ^
@@ -641,14 +781,18 @@ jobs:
           src\tom\blitter_simd_sse2.c
 
   vita-build:
+    needs: [core-plan]
+    if: needs.core-plan.outputs.reuse != 'true'
     name: build-PS Vita
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     container:
       image: vitasdk/vitasdk:latest
     steps:
     - uses: actions/checkout@v7
 
     - name: Build
+      env:
+        RELEASE_DEBUG_INFO: '1'
       run: make -j4 platform=vita
 
     - name: Upload artifact
@@ -659,8 +803,10 @@ jobs:
         if-no-files-found: error
 
   switch-build:
+    needs: [core-plan]
+    if: needs.core-plan.outputs.reuse != 'true'
     name: build-Nintendo Switch
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     container:
       image: devkitpro/devkita64:latest
     steps:
@@ -670,6 +816,7 @@ jobs:
       run: make -j4 platform=libnx
       env:
         DEVKITPRO: /opt/devkitpro
+        RELEASE_DEBUG_INFO: '1'
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7
@@ -678,25 +825,9 @@ jobs:
         path: virtualjaguar_libretro_libnx.a
         if-no-files-found: error
 
-  editorconfig-lint:
-    name: EditorConfig compliance check
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Install editorconfig-checker
-      run: |
-        VERSION=v3.0.3
-        curl -fsSL "https://github.com/editorconfig-checker/editorconfig-checker/releases/download/${VERSION}/ec-linux-amd64.tar.gz" \
-          | tar -xz -C /tmp
-        sudo install -m 0755 /tmp/bin/ec-linux-amd64 /usr/local/bin/ec
-
-    - name: Run editorconfig-checker
-      run: ec -verbose
-
   coverage:
     name: Code coverage (gcov + codecov)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     # Coverage runs are advisory -- they don't gate merges.  The PR
     # delta is what reviewers care about; codecov posts that as a
     # comment automatically.
@@ -724,7 +855,7 @@ jobs:
 
   sanitizers:
     name: AddressSanitizer + UndefinedBehaviorSanitizer
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     # Initially advisory: lets the job report findings without blocking
     # PRs while we triage the existing UB the cppcheck job already
     # flagged (signed shifts in src/tom/{gpu,op}.c, etc.).  Flip to
@@ -766,7 +897,7 @@ jobs:
 
   clang-tidy:
     name: clang-tidy on changed files
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && contains(fromJSON(vars.VJ_TEMP_RUNNERS || '{"refs":[]}').refs, github.ref) && fromJSON(vars.VJ_TEMP_RUNNERS)['ubuntu-latest'] || 'ubuntu-latest' }}
     # Advisory at first.  The .clang-tidy check list is curated, but
     # the first pass over emulator C will surface noisy true positives
     # that need triage.  Flip continue-on-error to false once the
@@ -804,8 +935,15 @@ jobs:
           # capability macros and includes). They are covered instead by
           # c89-lint's per-arch pass, which compiles them the way the
           # build does.
+          #
+          # src/jerry/dsp_exec_untimed.h is the same kind of fragment: a
+          # function body dsp.c includes twice, using dsp.c's statics.
+          # Standalone it is nothing but undeclared identifiers.  Its code
+          # is still linted, through dsp.c, because HeaderFilterRegex
+          # covers src/jerry.
           FILES=$(git diff --name-only --diff-filter=d "$BASE"...HEAD -- '*.c' '*.h' \
             | grep -Ev '^(src/m68000/|src/bios/jag.*\.c$|libretro-common/|src/core/version\.h$|src/(tom|jerry)/[a-z0-9_]+_simd_(neon|sse2|scalar)\.(c|h)$)' \
+            | grep -v '^src/jerry/dsp_exec_untimed\.h$' \
             | grep -E '^(src/|libretro\.c$)' || true)
           if [ -z "$FILES" ]; then
             echo "No relevant C files changed; skipping clang-tidy."
@@ -814,69 +952,3 @@ jobs:
           echo "==> Running clang-tidy on:"
           echo "$FILES"
           echo "$FILES" | xargs clang-tidy -p . --quiet --warnings-as-errors='*'
-
-  cppcheck:
-    name: cppcheck static analysis
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Install cppcheck
-      run: sudo apt-get update && sudo apt-get install -y cppcheck
-
-    - name: Run cppcheck
-      run: |
-        # Scan in-tree sources only.  src/m68000 is machine-generated
-        # UAE 68K, src/bios/jag*.c are bin2c hex tables, and
-        # libretro-common is a vendored subtree -- all excluded.
-        #
-        # Suppressions live in cppcheck-suppressions.txt with rationale.
-        # cppcheck 2.13 (Ubuntu 24.04) doesn't accept comment lines in
-        # the suppressions file; strip them before passing.
-        bash scripts/gen-version-h.sh
-        # POSIX character class -- not GNU grep's \s extension.
-        grep -vE '^[[:space:]]*(#|$)' cppcheck-suppressions.txt > /tmp/cppcheck-suppressions.txt
-        cppcheck \
-          --enable=warning,performance,portability \
-          --suppress=missingIncludeSystem \
-          --suppress=unusedFunction \
-          --suppressions-list=/tmp/cppcheck-suppressions.txt \
-          --error-exitcode=1 \
-          -i src/m68000 -i src/bios -i libretro-common \
-          -I src -I src/core -I src/tom -I src/jerry -I src/cd \
-          -I src/bios -I src/m68000 -I libretro-common/include \
-          -DINLINE=inline -D__LIBRETRO__ \
-          --quiet \
-          src/ libretro.c
-
-  c89-lint:
-    name: C89 compliance check
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Check for declaration-after-statement
-      run: |
-        echo "==> Checking C89 compliance (catches MSVC C89 errors)..."
-        scripts/c89-lint.sh
-
-    - name: Verify .info display_version matches Makefile
-      run: bash scripts/check-info-version.sh
-
-    - name: Check for stdbool.h usage (use boolean.h instead)
-      run: |
-        echo "==> Checking for direct stdbool.h includes..."
-        FAILED=0
-        for f in libretro.c $(git ls-files 'src/**/*.c' 'src/**/*.h'); do
-          case "$f" in
-            src/core/boolean.h) continue ;;
-          esac
-          if grep -n '#include.*<stdbool\.h>' "$f" 2>/dev/null; then
-            echo "::error file=$f::Use <boolean.h> instead of <stdbool.h> (MSVC 2005/2010 compat)"
-            FAILED=1
-          fi
-        done
-        if [ "$FAILED" = "1" ]; then
-          exit 1
-        fi
-        echo "==> No direct stdbool.h includes found"

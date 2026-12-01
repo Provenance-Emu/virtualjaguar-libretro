@@ -19,9 +19,14 @@
       jaguar*;
       Halfline*;
       jaguarMainRAM;
+      m68kClockScalePct;
+      riscClockScalePct;
       jaguarMainROM;
       jagMemSpace;
+      FindRomIdentifier;
+      FindVerifiedRomVariant;
       busArbiter;
+      riscClockScalePct;
       gpuPCSample;
       m68kPCSample;
       m68kPCSampleIdx;
@@ -36,6 +41,13 @@
       UART*;
       JLink*;
       VM*;
+      InitializeEventList;
+      SubtractEventTimes;
+      GetTimeToNextEvent;
+      HandleNextEvent;
+      SetCallbackTime;
+      EventStateSave;
+      EventStateLoad;
       TOM*;
       OP*;
       tomRam8;
@@ -59,6 +71,7 @@
       CDROM*;
       CDIntf*;
       CDTrace*;
+      CrashDetect*;
       BUTCH*;
       GetRamPtr;
       bootConfig;
@@ -66,6 +79,10 @@
       jaguar_cd_*;
       ResolveBootConfig;
       BlitterCompare*;
+      BlitterIsHung;
+      BlitterNeverEndsApprox;
+      BlitterReadLong;
+      BlitterWriteLong;
       DAC*;
       Joystick*;
       joypad0Buttons;
@@ -73,6 +90,7 @@
       InputDev*;
       Quad*;
       MTState*;
+      mtMem;
       NVMBios*;
       NVM_*;
       JGD*;
@@ -113,5 +131,7 @@
       vjtrace_*;
     VJPerf*;
     vjPerfActive;
+    VJDebug*;
+    vjDebugFrame;
    local: *;
 };

@@ -18,6 +18,7 @@ int64_t rfread(void* buffer, size_t elem_size, size_t elem_count, RFILE* stream)
 
 #include "cheat.h"
 #include "crash_detect.h"
+#include "vj_frontend_ext.h"
 #include "perf_iface.h"
 #include "vjtrace.h"
 #include "crc32.h"
@@ -58,8 +59,10 @@ int64_t rfread(void* buffer, size_t elem_size, size_t elem_count, RFILE* stream)
 #include "vjag_memory.h"
 #include "state.h"
 #include "titledb.h"
+#include "jaggd_fs.h"
 #include "titlehook.h"
 #include "gdbstub.h"
+#include "vjdebug.h"
 #include "log.h"
 /* CORE_VERSION.  scripts/gen-version-h.sh writes src/core/version.h with
  * the short git rev in it; the Makefile and jni/Android.mk both run it at
@@ -142,6 +145,12 @@ static int video_buffer_alloc_pixels = VIDEO_BUFFER_PIXELS;
 /* One-shot latch for the "restart required" notice when the
  * internal-resolution option changes mid-game. */
 static int hires_restart_notice_logged = 0;
+/* Load-time latches for the boot ROM and PAL options (#858): the option
+ * value seen at load, and a one-shot "takes effect on restart" notice. */
+static bool bios_option_at_load        = false;
+static bool ntsc_option_at_load        = true;
+static int  bios_restart_notice_logged = 0;
+static int  pal_restart_notice_logged  = 0;
 /* Same one-shot latch for the enhancement-hooks gate (issue #370).  Hooks
  * are applied once at content load; toggling mid-session cannot un-patch
  * (reverting would need a saved original the design deliberately does not
@@ -484,7 +493,7 @@ static bool content_loaded         = false;
  * everything else keys off jaguar_cd_mode / jaguarCartInserted as before. */
 static bool no_game_active         = false;
 static bool show_cd_options        = true;
-static bool show_cart_bios_option  = true;
+static bool show_cart_options      = true;
 /* 16bpp preview interpretation only matters while texture dump is on
  * (#369).  Defaults visible, like the other show_* gates, so the first
  * update_option_visibility() sees a change and hides it while the dump
@@ -977,6 +986,25 @@ static int netlink_resolve_mode(const char *v)
    return JLINK_MODE_DISABLED;
 }
 
+/* RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY wrapper (#850).
+ *
+ * The call is only a hint, and libretro.h defines its return value as
+ * "this environment call is available" (true even for an option that does
+ * not exist).  A frontend that answers false has no option-visibility
+ * support at all, so every option simply stays visible -- the safe state,
+ * since visibility never changes what an option does.  The first refusal is
+ * latched and the rest of the session stops asking.  -1 = not asked yet.
+ * Reset in retro_deinit (iOS never dlcloses the core). */
+static int option_display_supported = -1;
+
+static void option_display_push(const struct retro_core_option_display *d)
+{
+   if (option_display_supported == 0)
+      return;
+   option_display_supported =
+      environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, (void *)d) ? 1 : 0;
+}
+
 static bool update_option_visibility(void)
 {
    struct retro_core_option_display option_display;
@@ -1011,13 +1039,13 @@ static bool update_option_visibility(void)
 
          build_port_option_key(key, sizeof(key), i, "_numpad_to_kb");
          option_display.key = key;
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+         option_display_push(&option_display);
 
          for (j = 0; j < ARRAY_SIZE(retropad_option_map); j++)
          {
             build_port_option_key(key, sizeof(key), i, retropad_option_map[j].suffix);
             option_display.key = key;
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+            option_display_push(&option_display);
          }
       }
 
@@ -1036,14 +1064,27 @@ static bool update_option_visibility(void)
          "virtualjaguar_cd_trace",
          "virtualjaguar_memory_track",
       };
-      bool show_cd_prev        = show_cd_options;
-      bool show_cart_bios_prev = show_cart_bios_option;
+      /* Cartridge-only settings (#850).  Each is inert, or refused, for
+       * CD content: the cartridge BIOS setting is ignored there
+       * (ResolveBootConfig() lets CD Boot Mode drive showBootROM); the
+       * GameDrive is only reached from the cart ROM loader (JGDLoadROM,
+       * file.c); enhancement hooks refuse anything but a cartridge ROM
+       * image (TitleHookApplyROM); blit memoization refuses CD content
+       * (BlitMemoSetMode).  Hidden for CD ONLY -- a RAM-loaded executable
+       * is not CD, so it keeps the full set. */
+      static const char * const cart_only_keys[] = {
+         "virtualjaguar_bios",
+         "virtualjaguar_bios_type",
+         "virtualjaguar_jgd",
+         "virtualjaguar_jgd_sd",
+         "virtualjaguar_enhancement_hooks",
+         "virtualjaguar_blit_memo",
+      };
+      bool show_cd_prev   = show_cd_options;
+      bool show_cart_prev = show_cart_options;
 
-      show_cd_options       = (!content_loaded || jaguar_cd_mode);
-      /* The cartridge BIOS setting is ignored for CD content —
-       * ResolveBootConfig() lets CD Boot Mode drive showBootROM — so
-       * showing it there would advertise a control that does nothing. */
-      show_cart_bios_option = (!content_loaded || !jaguar_cd_mode);
+      show_cd_options   = (!content_loaded || jaguar_cd_mode);
+      show_cart_options = (!content_loaded || !jaguar_cd_mode);
 
       if (force || show_cd_options != show_cd_prev)
       {
@@ -1051,21 +1092,19 @@ static bool update_option_visibility(void)
          for (i = 0; i < ARRAY_SIZE(cd_only_keys); i++)
          {
             option_display.key = cd_only_keys[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                       &option_display);
+            option_display_push(&option_display);
          }
          updated = true;
       }
 
-      if (force || show_cart_bios_option != show_cart_bios_prev)
+      if (force || show_cart_options != show_cart_prev)
       {
-         option_display.visible = show_cart_bios_option;
-         option_display.key     = "virtualjaguar_bios";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
-         option_display.key     = "virtualjaguar_bios_type";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
+         option_display.visible = show_cart_options;
+         for (i = 0; i < ARRAY_SIZE(cart_only_keys); i++)
+         {
+            option_display.key = cart_only_keys[i];
+            option_display_push(&option_display);
+         }
          updated = true;
       }
    }
@@ -1094,8 +1133,7 @@ static bool update_option_visibility(void)
          for (i = 0; i < ARRAY_SIZE(mouse_keys); i++)
          {
             option_display.key = mouse_keys[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                       &option_display);
+            option_display_push(&option_display);
          }
          updated = true;
       }
@@ -1123,8 +1161,7 @@ static bool update_option_visibility(void)
          for (i = 0; i < ARRAY_SIZE(rotary_keys); i++)
          {
             option_display.key = rotary_keys[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                       &option_display);
+            option_display_push(&option_display);
          }
          updated = true;
       }
@@ -1152,8 +1189,7 @@ static bool update_option_visibility(void)
          for (i = 0; i < ARRAY_SIZE(analog_keys); i++)
          {
             option_display.key = analog_keys[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                       &option_display);
+            option_display_push(&option_display);
          }
          updated = true;
       }
@@ -1175,8 +1211,7 @@ static bool update_option_visibility(void)
       {
          option_display.visible = show_texdump_16bpp;
          option_display.key     = "virtualjaguar_texdump_16bpp";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
+         option_display_push(&option_display);
          updated = true;
       }
    }
@@ -1192,8 +1227,7 @@ static bool update_option_visibility(void)
       {
          option_display.visible = show_texture_replace;
          option_display.key     = "virtualjaguar_texture_replace";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
+         option_display_push(&option_display);
          updated = true;
       }
    }
@@ -1225,16 +1259,14 @@ static bool update_option_visibility(void)
       {
          option_display.visible = show_netlink_host;
          option_display.key     = "virtualjaguar_netlink_host";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
+         option_display_push(&option_display);
          updated = true;
       }
       if (force || show_netlink_port != show_netlink_port_prev)
       {
          option_display.visible = show_netlink_port;
          option_display.key     = "virtualjaguar_netlink_port";
-         environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                    &option_display);
+         option_display_push(&option_display);
          updated = true;
       }
    }
@@ -1263,8 +1295,7 @@ static bool update_option_visibility(void)
          for (i = 0; i < ARRAY_SIZE(voice_keys); i++)
          {
             option_display.key = voice_keys[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY,
-                       &option_display);
+            option_display_push(&option_display);
          }
          updated = true;
       }
@@ -2081,6 +2112,8 @@ static int netlink_host_option_index(void)
  * failing), then jaghub.local and vj_netlink.txt -- the existing presets
  * stay selectable, peers are added, not substituted. Capped at
  * JLINK_DISC_MAX_PEERS entries. */
+static bool core_options_push(void);
+
 static void netlink_rebuild_host_options(void)
 {
    int idx, i, n, peer_count, my_device;
@@ -2091,6 +2124,7 @@ static void netlink_rebuild_host_options(void)
    int cur_host_known;
    int cur_host_is_preset;
    int cur_host_found;
+   int cur_host_was_listed;
    bool options_pushed;
 
    idx = netlink_host_option_index();
@@ -2106,6 +2140,7 @@ static void netlink_rebuild_host_options(void)
    cur_host_known     = 0;
    cur_host_is_preset = 0;
    cur_host_found     = 0;
+   cur_host_was_listed = 0;
    {
       struct retro_variable cur;
 
@@ -2119,6 +2154,17 @@ static void netlink_rebuild_host_options(void)
          cur_host_is_preset = !strcmp(cur_host, "127.0.0.1")
                                || !strcmp(cur_host, "jaghub.local")
                                || !strcmp(cur_host, "vj_netlink.txt");
+         /* Was it in the list the frontend was offering?  A frontend with
+          * free-form option entry (the standalone app) can hold a typed
+          * address that was never a picker row: nothing "dropped off the
+          * LAN" for that, so it must not draw the fallback warning below.
+          * A list-only frontend never holds a value outside its list. */
+         for (i = 0; option_defs_us[idx].values[i].value; i++)
+            if (!strcmp(option_defs_us[idx].values[i].value, cur_host))
+            {
+               cur_host_was_listed = 1;
+               break;
+            }
       }
    }
 
@@ -2188,7 +2234,9 @@ static void netlink_rebuild_host_options(void)
    option_defs_us[idx].values[n].value = NULL;
    option_defs_us[idx].values[n].label = NULL;
 
-   options_pushed = environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &options_us);
+   /* Through the shared push, not &options_us directly: a title that has
+    * option explanations live (#841) must keep them across this rebuild. */
+   options_pushed = core_options_push();
 
    /* SET_CORE_OPTIONS_V2 rebuilds RetroArch's whole core_option_manager
     * from these definitions, which carry no visibility field -- every
@@ -2224,7 +2272,8 @@ static void netlink_rebuild_host_options(void)
               "discovered peer%s not shown\n",
               peer_count, peer_count == 1 ? "" : "s");
 
-   if (cur_host_known && !cur_host_is_preset && !cur_host_found)
+   if (cur_host_known && !cur_host_is_preset && !cur_host_found
+       && cur_host_was_listed)
    {
       LOG_WRN("[NETLINK] selected host %s dropped off the LAN -- falling "
               "back to 127.0.0.1\n", cur_host);
@@ -2344,21 +2393,23 @@ static bool titledb_negative_warn_seen(const char *key)
  * largest speed lever the core has (66-87% less DSP interpretation on the
  * titles measured, #569, plus the GPU port), and DSPExec()/GPUExec() gate
  * it off entirely whenever certain other options are active -- see the
- * gate comment at the top of DSPExec() in src/jerry/dsp.c.  So a user who raises the RISC overclock on
- * a borderline-slow title pays the overclock's own cost AND silently
- * forfeits the bigger win: it reads as "overclocking made it much slower"
- * with nothing anywhere to explain why.  Name the suppressor in the log.
+ * gate comment at the top of DSPExec() in src/jerry/dsp.c.  So a user who
+ * enables one of them on a borderline-slow title pays its cost AND silently
+ * forfeits the bigger win: it reads as "this made it much slower" with
+ * nothing anywhere to explain why.  Name the suppressor in the log.  (The
+ * RISC clock scale used to be on this list; it is not any more -- the skip
+ * is exact under any scale, see the gate comment in DSPExec().)
  *
  * Warn, never override.  User-set values always win -- the same hard rule
  * get_variable_pertitle() honours for known-bad titledb entries -- so this
  * only reports the conflict; nothing here changes a setting.
  *
- * The list mirrors the gate EXACTLY, and two plausible-looking options are
- * deliberately absent because they are not in it: the M68K clock scale
- * (m68kClockScalePct appears in the DSP's budget arithmetic but not in the
- * gate) and Blitter Bus Timing (vjs.blitterTiming never reaches
+ * The list mirrors the gate EXACTLY, and three plausible-looking options are
+ * deliberately absent because they are not in it: the RISC clock scale, the
+ * M68K clock scale (m68kClockScalePct appears in the DSP's budget arithmetic
+ * but not in the gate) and Blitter Bus Timing (vjs.blitterTiming never reaches
  * busArbiter.enabled -- only virtualjaguar_dram_timing sets that).  Warning
- * on either would be a false positive on the most likely overclock
+ * on any of them would be a false positive on the most likely overclock
  * combination of all.  The vjtrace/watchpoint suppressor is omitted too: it
  * is dev-facing and can be armed long after check_variables() has run.
  *
@@ -2388,22 +2439,39 @@ static void perf_conflict_append(char *buf, size_t cap, const char *what)
    strncat(buf, what, cap - used - 1);
 }
 
+/* Which options currently switch the RISC idle-skip off.  Mirrors the gate
+ * at the top of DSPExec() (src/jerry/dsp_exec_untimed.h) -- see the comment
+ * above for what is deliberately absent.  Blit memoization is absent too
+ * (#952): it no longer switches the skip off.  Shared by the log warning below and the option
+ * sublabel (#841), so the two can never name different suppressors. */
+#define IDLE_SUP_DRAM  1u
+#define IDLE_SUP_PIPE  2u
+
+static unsigned idle_skip_suppressor_mask(void)
+{
+   unsigned mask = 0;
+
+   if (busArbiter.enabled)
+      mask |= IDLE_SUP_DRAM;
+   if (vjs.gpuPipelineTiming)
+      mask |= IDLE_SUP_PIPE;
+   return mask;
+}
+
 static void perf_warn_idle_skip_suppressed(void)
 {
    char who[192];
+   unsigned mask;
 
    if (perf_conflict_warned || !vjs.riscIdleSkip)
       return;
 
    who[0] = '\0';
-   if (riscClockScalePct != 100)
-      perf_conflict_append(who, sizeof(who), "virtualjaguar_risc_clock_scale");
-   if (busArbiter.enabled)
+   mask = idle_skip_suppressor_mask();
+   if (mask & IDLE_SUP_DRAM)
       perf_conflict_append(who, sizeof(who), "virtualjaguar_dram_timing");
-   if (vjs.gpuPipelineTiming)
+   if (mask & IDLE_SUP_PIPE)
       perf_conflict_append(who, sizeof(who), "virtualjaguar_gpu_pipeline_timing");
-   if (blitMemoMode != BLIT_MEMO_OFF || blitMemoRecording)
-      perf_conflict_append(who, sizeof(who), "virtualjaguar_blit_memo");
 
    if (who[0] == '\0')
       return;
@@ -2413,6 +2481,424 @@ static void perf_warn_idle_skip_suppressed(void)
            "combination can run slower than idle-skip alone. Your settings "
            "are honored, not overridden.\n", who);
    perf_conflict_warned = 1;
+}
+
+/* Option explanations (issue #841).
+ *
+ * The core makes settings decisions the menu cannot show: a per-title DB row
+ * fills in an option left at its default, the enhancement profile drops or
+ * demotes those presets, and some options silently switch others off (the
+ * idle-skip suppressors above).  Two surfaces tell the player, both mirroring
+ * the [titledb] / [perf] log lines so screen and log agree:
+ *
+ *   - OSD notices (SET_MESSAGE_EXT, via netlink_osd()), edge-triggered and
+ *     latched once per load: one when presets were applied, one when the
+ *     profile suppressed or demoted them;
+ *   - the affected options' `info` (sublabel) amended with one sentence, by
+ *     re-pushing SET_CORE_OPTIONS_V2 with the option COUNT unchanged.
+ *
+ * Observation, not recomputation: get_variable_pertitle() is the single
+ * place a preset is substituted or dropped, so it records what it did per
+ * key (explain_observe) and this code only formats that record.
+ *
+ * Re-push contract.  A V2 push makes RetroArch tear down and rebuild its
+ * option manager (runloop.c): the old values are flushed to disk, the
+ * game/folder option flags are cleared, and the new manager re-detects the
+ * per-game / per-folder file from the content path and reloads values from
+ * it -- so the user's values survive (verified against RetroArch's
+ * runloop.c, see docs/settings-and-performance-guide.md).  A rebuild resets
+ * every row to visible, hence the visibility_force_push after each push.
+ * The push happens ONLY at load end and from check_variables() when an
+ * option change alters the amendment set -- never per frame, and NEVER from
+ * inside update_option_visibility() (the frontend's update-display callback
+ * runs while its menu is iterating options).  The user's value is never
+ * written back (no SET_VARIABLE): the combination is explained, not fixed.
+ *
+ * option_defs_us / options_us are never mutated by this code: amended
+ * definitions live in a static copy, so unload (and the iOS no-dlclose
+ * static reset in retro_deinit) restores the originals simply by pushing
+ * &options_us again or by forgetting the copy. */
+#define EXPLAIN_MAX_OBS     8
+#define EXPLAIN_MAX_AMEND   8
+#define EXPLAIN_NOTE_MAX    384
+#define EXPLAIN_INFO_MAX    3072
+#define EXPLAIN_DEFS_MAX    144
+
+#define EXPLAIN_OBS_NONE    0
+#define EXPLAIN_OBS_APPLIED 1  /* DB value substituted for a default option */
+#define EXPLAIN_OBS_DROPPED 2  /* DB value withheld by the enhancement profile */
+
+/* Compile-time guard (C89 negative-array trick): the static copy below must
+ * hold every definition plus the terminator.  Adding options past the limit
+ * fails the build here instead of truncating the pushed table. */
+typedef char explain_defs_fit_check
+   [(sizeof(option_defs_us) / sizeof(option_defs_us[0])
+     <= EXPLAIN_DEFS_MAX) ? 1 : -1];
+
+typedef struct {
+   char key[64];
+   char value[32];
+   char reason[64];
+   int  state;
+   int  cls;
+} explain_obs_t;
+
+typedef struct {
+   int  idx;                      /* index into option_defs_us */
+   char note[EXPLAIN_NOTE_MAX];
+} explain_amend_t;
+
+static explain_obs_t   explain_obs[EXPLAIN_MAX_OBS];
+static int             explain_obs_count;
+static explain_amend_t explain_cur[EXPLAIN_MAX_AMEND]; /* live in frontend */
+static int             explain_cur_n;
+static int             explain_pushed;   /* amended defs are live */
+static int             explain_load_notice_done;
+static int             explain_suppress_notice_done;
+static char            explain_info_buf[EXPLAIN_MAX_AMEND][EXPLAIN_INFO_MAX];
+static struct retro_core_option_v2_definition
+                       explain_defs[EXPLAIN_DEFS_MAX];
+static struct retro_core_options_v2 explain_opts;
+
+static int explain_find_def(const char *key)
+{
+   int i;
+
+   for (i = 0; option_defs_us[i].key; i++)
+      if (!strcmp(option_defs_us[i].key, key))
+         return i;
+   return -1;
+}
+
+/* Short option name for prose: the definition's desc without its trailing
+ * parenthetical ("Blitter Bus Timing (Experimental)" -> "Blitter Bus
+ * Timing").  Taken from the definitions so wording changes cannot drift. */
+static void explain_option_name(int idx, char *out, size_t cap)
+{
+   const char *desc = option_defs_us[idx].desc;
+   size_t len = strlen(desc);
+   const char *p;
+
+   if (len > 0 && desc[len - 1] == ')')
+   {
+      /* Last " (" that is balanced back to the closing paren. */
+      for (p = desc + len - 1; p > desc; p--)
+         if (p[0] == '(' && p[-1] == ' ')
+         {
+            len = (size_t)(p - desc) - 1;
+            break;
+         }
+   }
+   if (len >= cap)
+      len = cap - 1;
+   memcpy(out, desc, len);
+   out[len] = '\0';
+}
+
+/* Human text for a value: its label when the definition has one, else
+ * on/off for the enabled/disabled pairs, else the raw value. */
+static const char *explain_value_text(int idx, const char *value)
+{
+   const struct retro_core_option_value *v = option_defs_us[idx].values;
+
+   for (; v->value; v++)
+      if (!strcmp(v->value, value))
+      {
+         if (v->label)
+            return v->label;
+         break;
+      }
+   if (!strcmp(value, "enabled"))
+      return "on";
+   if (!strcmp(value, "disabled"))
+      return "off";
+   return value;
+}
+
+/* Record what get_variable_pertitle() did with `key` on this read.  A key
+ * never observed non-NONE stays out of the table; one that was is updated in
+ * place, so a user choosing a value (APPLIED -> NONE) retires its note. */
+static void explain_observe(const char *key, int state, const char *value,
+                            int cls, const char *reason)
+{
+   int i;
+   explain_obs_t *o = NULL;
+
+   for (i = 0; i < explain_obs_count; i++)
+      if (!strcmp(explain_obs[i].key, key))
+      {
+         o = &explain_obs[i];
+         break;
+      }
+   if (!o)
+   {
+      if (state == EXPLAIN_OBS_NONE || explain_obs_count >= EXPLAIN_MAX_OBS)
+         return;
+      o = &explain_obs[explain_obs_count++];
+      snprintf(o->key, sizeof(o->key), "%s", key);
+   }
+   o->state = state;
+   o->cls   = cls;
+   snprintf(o->value, sizeof(o->value), "%s", value ? value : "");
+   snprintf(o->reason, sizeof(o->reason), "%s", reason ? reason : "");
+}
+
+/* Add `note` to the amendment for option `idx`, keeping the list sorted by
+ * idx (so the set compares equal regardless of observation order) and
+ * joining several notes for one option with a space. */
+static void explain_add(explain_amend_t *list, int *n, int idx,
+                        const char *note)
+{
+   int i, j;
+   size_t used;
+
+   for (i = 0; i < *n; i++)
+      if (list[i].idx == idx)
+      {
+         used = strlen(list[i].note);
+         if (used + 2 < sizeof(list[i].note))
+            snprintf(list[i].note + used, sizeof(list[i].note) - used,
+                     " %s", note);
+         return;
+      }
+   if (*n >= EXPLAIN_MAX_AMEND)
+      return;
+   for (i = 0; i < *n && list[i].idx < idx; i++)
+      ;
+   for (j = *n; j > i; j--)
+      list[j] = list[j - 1];
+   list[i].idx = idx;
+   snprintf(list[i].note, sizeof(list[i].note), "%s", note);
+   (*n)++;
+}
+
+/* The amendment set implied by the current state. */
+static void explain_compute(explain_amend_t *out, int *count)
+{
+   int i, idx, n = 0;
+   unsigned mask;
+   char note[EXPLAIN_NOTE_MAX];
+   char who[192];
+   char name[64];
+
+   for (i = 0; i < explain_obs_count; i++)
+   {
+      const explain_obs_t *o = &explain_obs[i];
+
+      if (o->state == EXPLAIN_OBS_NONE)
+         continue;
+      idx = explain_find_def(o->key);
+      if (idx < 0)
+         continue;
+      if (o->state == EXPLAIN_OBS_APPLIED)
+         snprintf(note, sizeof(note),
+                  "This game: set to %s by its per-title preset. Choose a "
+                  "value to override.", explain_value_text(idx, o->value));
+      else
+         snprintf(note, sizeof(note),
+                  "This game's per-title preset (%s) is not applied: %s. "
+                  "Choose it yourself to use it anyway.",
+                  explain_value_text(idx, o->value), o->reason);
+      explain_add(out, &n, idx, note);
+   }
+
+   mask = vjs.riscIdleSkip ? idle_skip_suppressor_mask() : 0;
+   idx  = mask ? explain_find_def("virtualjaguar_risc_idle_skip") : -1;
+   if (idx >= 0)
+   {
+      who[0] = '\0';
+      if (mask & IDLE_SUP_DRAM)
+         i = explain_find_def("virtualjaguar_dram_timing");
+      else
+         i = -1;
+      if (i >= 0)
+      {
+         explain_option_name(i, name, sizeof(name));
+         perf_conflict_append(who, sizeof(who), name);
+      }
+      if (mask & IDLE_SUP_PIPE)
+         i = explain_find_def("virtualjaguar_gpu_pipeline_timing");
+      else
+         i = -1;
+      if (i >= 0)
+      {
+         explain_option_name(i, name, sizeof(name));
+         perf_conflict_append(who, sizeof(who), name);
+      }
+      if (who[0])
+      {
+         snprintf(note, sizeof(note), "Inactive: suppressed by %s.", who);
+         explain_add(out, &n, idx, note);
+      }
+   }
+   *count = n;
+}
+
+/* Push the current definitions: &options_us untouched when nothing is
+ * amended, else the static amended copy.  Shared with the netlink host
+ * picker rebuild, which also pushes definitions and must not undo these.
+ * The return value is the frontend's, which is "categories enabled", not
+ * "accepted" -- callers wanting more than best-effort must not read it
+ * as success. */
+static bool core_options_push(void)
+{
+   size_t n, i;
+
+   if (explain_cur_n == 0)
+      return environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &options_us);
+
+   for (n = 0; option_defs_us[n].key; n++)
+      ;
+   memcpy(explain_defs, option_defs_us, (n + 1) * sizeof(explain_defs[0]));
+   for (i = 0; i < (size_t)explain_cur_n; i++)
+   {
+      struct retro_core_option_v2_definition *d =
+         &explain_defs[explain_cur[i].idx];
+      const char *orig = d->info;
+
+      snprintf(explain_info_buf[i], sizeof(explain_info_buf[i]), "%s%s%s",
+               explain_cur[i].note, orig ? " " : "", orig ? orig : "");
+      d->info = explain_info_buf[i];
+      /* A categorized info string would shadow the amended one. */
+      d->info_categorized = NULL;
+   }
+   explain_opts.categories  = options_us.categories;
+   explain_opts.definitions = explain_defs;
+   return environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &explain_opts);
+}
+
+/* Re-push definitions and put the frontend's row visibility back: the
+ * rebuild resets every row to visible (see visibility_force_push). */
+static void explain_repush(void)
+{
+   unsigned version = 0;
+
+   /* Do not send V2 definitions to a frontend that said it cannot take
+    * them.  (core_options_push() itself stays ungated: the netlink picker
+    * has always pushed unconditionally and handles a refusal.) */
+   if (!environ_cb(RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION, &version))
+      version = 0;
+   if (version < 2)
+      return;
+   core_options_push();
+   visibility_force_push = 1;
+   update_option_visibility();
+}
+
+static int explain_same(const explain_amend_t *next, int next_n)
+{
+   int i;
+
+   if (next_n != explain_cur_n)
+      return 0;
+   for (i = 0; i < next_n; i++)
+      if (next[i].idx != explain_cur[i].idx
+          || strcmp(next[i].note, explain_cur[i].note) != 0)
+         return 0;
+   return 1;
+}
+
+/* OSD notices.  Each latches for the load, so a menu visit or a repeated
+ * check_variables() never repeats it. */
+static void explain_flush_notices(void)
+{
+   int i, idx, ne = 0, nc = 0;
+   const char *title = TitleDBTitleName();
+   char enh[160], compat[160], name[64], piece[96];
+
+   if (!title)
+      title = "This title";
+
+   if (!explain_load_notice_done)
+   {
+      explain_load_notice_done = 1;
+      enh[0] = compat[0] = '\0';
+      for (i = 0; i < explain_obs_count; i++)
+      {
+         const explain_obs_t *o = &explain_obs[i];
+
+         if (o->state != EXPLAIN_OBS_APPLIED)
+            continue;
+         idx = explain_find_def(o->key);
+         if (idx < 0)
+            continue;
+         explain_option_name(idx, name, sizeof(name));
+         snprintf(piece, sizeof(piece), "%s %s", name,
+                  explain_value_text(idx, o->value));
+         if (o->cls == TITLEDB_CLASS_COMPATIBILITY)
+         {
+            perf_conflict_append(compat, sizeof(compat), piece);
+            nc++;
+         }
+         else
+         {
+            perf_conflict_append(enh, sizeof(enh), piece);
+            ne++;
+         }
+      }
+      if (ne && nc)
+         netlink_osd("%s: %s (enhancement preset%s); %s (compatibility "
+                     "preset%s)", title, enh, ne > 1 ? "s" : "", compat,
+                     nc > 1 ? "s" : "");
+      else if (ne)
+         netlink_osd("%s: %s (enhancement preset%s)", title, enh,
+                     ne > 1 ? "s" : "");
+      else if (nc)
+         netlink_osd("%s: %s (compatibility preset%s)", title, compat,
+                     nc > 1 ? "s" : "");
+   }
+
+   if (!explain_suppress_notice_done)
+      for (i = 0; i < explain_obs_count; i++)
+         if (explain_obs[i].state == EXPLAIN_OBS_DROPPED)
+         {
+            explain_suppress_notice_done = 1;
+            netlink_osd("%s: per-title enhancement presets not applied (%s)",
+                        title, explain_obs[i].reason);
+            break;
+         }
+}
+
+/* Called once the load has resolved every option (end of retro_load_game)
+ * and from check_variables() afterwards.  Notices first, then the sublabel
+ * re-push -- which happens only when the amendment SET changed. */
+static void explain_update(void)
+{
+   explain_amend_t next[EXPLAIN_MAX_AMEND];
+   int next_n = 0;
+
+   if (!environ_cb)
+      return;
+   explain_flush_notices();
+   explain_compute(next, &next_n);
+   if (explain_same(next, next_n))
+      return;
+   memcpy(explain_cur, next, sizeof(next[0]) * (size_t)next_n);
+   explain_cur_n  = next_n;
+   explain_pushed = (next_n > 0);
+   explain_repush();
+}
+
+/* Per-load / unload / deinit reset, iOS-no-dlclose safe.
+ *   0 load start: forget observations and notice latches only.  The live
+ *     amendment record is kept so a stale one from a title that was never
+ *     unloaded is diffed away (and restored) at this load's explain_update.
+ *   1 unload: forget everything and put the original definitions back.
+ *   2 deinit: forget everything, push nothing (the core is going away; the
+ *     next retro_set_environment pushes the pristine tables). */
+static void explain_reset(int mode)
+{
+   int restore = (mode == 1 && explain_pushed && environ_cb);
+
+   explain_obs_count            = 0;
+   explain_load_notice_done     = 0;
+   explain_suppress_notice_done = 0;
+   if (mode == 0)
+      return;
+   explain_cur_n  = 0;
+   explain_pushed = 0;
+   if (restore)
+      explain_repush();
 }
 
 /* Enhancement profile (P9, docs/perf-audit-2026-08.md).
@@ -2576,19 +3062,26 @@ static bool get_variable_pertitle(struct retro_variable *var)
 {
    bool ok = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, var) && var->value;
    const char *ovr, *def;
+   int at_default;
+   int noted = 0;  /* an APPLIED/DROPPED observation was recorded (#841) */
 
    if (!pertitle_enabled)
+   {
+      explain_observe(var->key, EXPLAIN_OBS_NONE, NULL, 0, NULL);
       return ok;
+   }
 
    def = core_option_default(var->key);
    ovr = TitleDBOverride(var->key);
+   at_default = (!ok || (def && !strcmp(var->value, def)));
 
    /* Enhancement profile (P9): when the profile resolves to 'performance',
     * a DB enhancement default is dropped HERE, before the substitution --
     * exactly as if the title had no row for this key.  Explicit user
     * choices never reach this branch (the substitution below only fires
     * with the option at its registered default), so they are untouched. */
-   if (ovr && enhancement_profile_governs(var->key))
+   if (ovr && enhancement_profile_governs(var->key)
+       && TitleDBOverrideClass(var->key) != TITLEDB_CLASS_COMPATIBILITY)
    {
       const char *why = NULL;
       if (enhancement_profile_suppressing(&why))
@@ -2608,11 +3101,19 @@ static bool get_variable_pertitle(struct retro_variable *var)
                        title ? title : "this title", why);
             enhancement_suppress_logged = 1;
          }
+         /* Only a preset that WOULD have applied (option at default) was
+          * actually dropped; an explicit user value was never in play. */
+         if (at_default)
+         {
+            explain_observe(var->key, EXPLAIN_OBS_DROPPED, ovr,
+                            TITLEDB_CLASS_ENHANCEMENT, why);
+            noted = 1;
+         }
          ovr = NULL;
       }
    }
 
-   if (ovr && (!ok || (def && !strcmp(var->value, def))))
+   if (ovr && at_default)
    {
       if (TitleDBUnsafeValue(var->key, ovr, def))
       {
@@ -2621,17 +3122,32 @@ static bool get_variable_pertitle(struct retro_variable *var)
                     "refusing the per-title default, staying at %s\n",
                     TitleDBTitleName(), var->key, ovr,
                     def ? def : "(unset)");
+         explain_observe(var->key, EXPLAIN_OBS_NONE, NULL, 0, NULL);
          return ok;
       }
       LOG_INF("[titledb] %s: %s=%s (option at default)\n",
               TitleDBTitleName(), var->key, ovr);
       var->value = ovr;
+      /* A preset equal to the registered default changes nothing the
+       * player could see (a real frontend reports the default for an
+       * untouched option, so e.g. an idle-skip row of "enabled" is a
+       * no-op there): keep the log line above, but neither notice nor
+       * sublabel should claim a change. */
+      if (def && !strcmp(ovr, def))
+         explain_observe(var->key, EXPLAIN_OBS_NONE, NULL, 0, NULL);
+      else
+         explain_observe(var->key, EXPLAIN_OBS_APPLIED, ovr,
+                         TitleDBOverrideClass(var->key), NULL);
       /* Arms the enhancement-profile 'auto' watch: a session where no DB
        * enhancement default applied has nothing to demote. */
-      if (enhancement_profile_governs(var->key))
+      if (enhancement_profile_governs(var->key)
+          && TitleDBOverrideClass(var->key) != TITLEDB_CLASS_COMPATIBILITY)
          titledb_enhancement_applied = 1;
       return true;
    }
+
+   if (!noted)
+      explain_observe(var->key, EXPLAIN_OBS_NONE, NULL, 0, NULL);
 
    if (ok && TitleDBUnsafeValue(var->key, var->value, def)
        && !titledb_negative_warn_seen(var->key))
@@ -2812,6 +3328,41 @@ static int32_t read_tune_exponent(const char *key)
       pct = 800;
 
    return (int32_t)((pct * 256) / 100);
+}
+
+/* Free-form clock-scale value ("175" or "175%") -> percent, clamped to
+ * 25..400.  An EXTRA accepted form: the listed values ("0.5x".."3x") are
+ * matched by strcmp before this is ever consulted, and every string the old
+ * ladder did not recognise ("1x", "3x" on the RISC option, garbage, "") has
+ * a non-digit, so it is rejected here and still falls through to 100 -- the
+ * stock behaviour is untouched.  Returns 0 when v is not 1-4 digits with an
+ * optional trailing '%'. */
+static int clock_scale_parse_percent(const char *v, uint32_t *out)
+{
+   uint32_t n = 0;
+   unsigned digits = 0;
+
+   if (!v)
+      return 0;
+   while (*v >= '0' && *v <= '9')
+   {
+      if (++digits > 4)
+         return 0;
+      n = n * 10u + (uint32_t)(*v - '0');
+      v++;
+   }
+   if (digits == 0)
+      return 0;
+   if (*v == '%')
+      v++;
+   if (*v != '\0')
+      return 0;
+   if (n < 25u)
+      n = 25u;
+   if (n > 400u)
+      n = 400u;
+   *out = n;
+   return 1;
 }
 
 static void check_variables(void)
@@ -3065,12 +3616,20 @@ static void check_variables(void)
    var.key = "virtualjaguar_blitter_timing";
    var.value = NULL;
    vjs.blitterTiming = false;
+   vjs.blitterTimingGpu = false;
    if (get_variable_pertitle(&var) && var.value)
-      vjs.blitterTiming = (strcmp(var.value, "enabled") == 0);
+   {
+      /* "enabled" prices every blit for both masters; "m68k" charges
+       * only the 68000 (#736: the GPU-side wait is what makes White Men
+       * Can't Jump's frame build overrun the field). */
+      vjs.blitterTimingGpu = (strcmp(var.value, "enabled") == 0);
+      vjs.blitterTiming = vjs.blitterTimingGpu
+                       || (strcmp(var.value, "m68k") == 0);
+   }
 
-   /* GPU pipeline/gateway timing (issue #401/#313).  Transient model
-    * state must not survive a toggle: a stale gateway timestamp from
-    * an earlier enabled period would charge phantom stalls on
+   /* GPU + DSP pipeline/gateway timing (issue #401/#313).  Transient
+    * model state must not survive a toggle: a stale gateway timestamp
+    * from an earlier enabled period would charge phantom stalls on
     * re-enable. */
    var.key = "virtualjaguar_gpu_pipeline_timing";
    var.value = NULL;
@@ -3080,7 +3639,10 @@ static void check_variables(void)
       if (get_variable_pertitle(&var) && var.value)
          vjs.gpuPipelineTiming = (strcmp(var.value, "enabled") == 0);
       if (pipeWas != vjs.gpuPipelineTiming)
+      {
          GPUPipeTimingReset();
+         DSPPipeTimingReset();
+      }
    }
 
    /* GPU/DSP idle-loop fast-forward (issue #569 + GPU port).  Bit-exact by
@@ -3148,6 +3710,8 @@ static void check_variables(void)
    m68kClockScalePct = 100;
    if (get_variable_pertitle(&var) && var.value)
    {
+      uint32_t typed_pct;
+
       if (strcmp(var.value, "0.5x") == 0)
          m68kClockScalePct = 50;
       else if (strcmp(var.value, "1.5x") == 0)
@@ -3156,6 +3720,8 @@ static void check_variables(void)
          m68kClockScalePct = 200;
       else if (strcmp(var.value, "3x") == 0)
          m68kClockScalePct = 300;
+      else if (clock_scale_parse_percent(var.value, &typed_pct))
+         m68kClockScalePct = typed_pct;   /* free-form "175" / "175%" */
    }
    /* Drop any carried sub-cycle remainder when the scale (possibly)
     * changed, so a new scale starts from a clean accumulator. */
@@ -3166,16 +3732,21 @@ static void check_variables(void)
    riscClockScalePct = 100;
    if (get_variable_pertitle(&var) && var.value)
    {
+      uint32_t typed_pct;
+
       if (strcmp(var.value, "0.5x") == 0)
          riscClockScalePct = 50;
       else if (strcmp(var.value, "1.5x") == 0)
          riscClockScalePct = 150;
       else if (strcmp(var.value, "2x") == 0)
          riscClockScalePct = 200;
+      else if (clock_scale_parse_percent(var.value, &typed_pct))
+         riscClockScalePct = typed_pct;   /* free-form "175" / "175%" */
    }
    /* Drop the GPU's sub-cycle bus-stall remainder when the RISC scale
     * (possibly) changed — mirrors M68KClockScaleReset() above. */
    GPUClockScaleReset();
+   DSPClockScaleReset();
 
    if (m68kClockScalePct != 100 || riscClockScalePct != 100)
       LOG_INF("[CLOCK] Non-stock clock scales active: M68K %u%%, RISC %u%% (enhancement mode; timing-sensitive bug reports are only valid at 1x)\n",
@@ -3264,15 +3835,33 @@ static void check_variables(void)
          voicechat_close_mic();
    }
 
+   /* Boot ROM and video standard are latched at content load (#858).
+    * retro_load_game() resolves vjs.useJaguarBIOS after this read (GPU-only
+    * cart autodetect, CD boot mode -> bootConfig.showBootROM), and the DSP
+    * reads it at runtime; PAL feeds the clock macros, but AV timing is only
+    * negotiated at load.  Re-applying either on a later option change (any
+    * option change re-runs this function) would undo the resolution or
+    * half-apply the standard, so after load only log the restart notice. */
    var.key = "virtualjaguar_bios";
    var.value = NULL;
 
    if (get_variable_pertitle(&var) && var.value)
    {
-      if (strcmp(var.value, "enabled") == 0)
-         vjs.useJaguarBIOS = true;
-      else
-         vjs.useJaguarBIOS = false;
+      bool bios_want = (strcmp(var.value, "enabled") == 0);
+      if (!content_loaded)
+      {
+         vjs.useJaguarBIOS = bios_want;
+         bios_option_at_load = bios_want;
+         bios_restart_notice_logged = 0;
+      }
+      else if (bios_want == bios_option_at_load)
+         bios_restart_notice_logged = 0;
+      else if (!bios_restart_notice_logged)
+      {
+         LOG_INF("[BIOS] boot ROM option change to %s takes effect on restart\n",
+                 var.value);
+         bios_restart_notice_logged = 1;
+      }
    }
 
    var.key = "virtualjaguar_bios_type";
@@ -3293,10 +3882,21 @@ static void check_variables(void)
 
    if (get_variable_pertitle(&var) && var.value)
    {
-      if (strcmp(var.value, "enabled") == 0)
-         vjs.hardwareTypeNTSC = false;
-      else
-         vjs.hardwareTypeNTSC = true;
+      bool ntsc_want = (strcmp(var.value, "enabled") != 0);
+      if (!content_loaded)
+      {
+         vjs.hardwareTypeNTSC = ntsc_want;
+         ntsc_option_at_load = ntsc_want;
+         pal_restart_notice_logged = 0;
+      }
+      else if (ntsc_want == ntsc_option_at_load)
+         pal_restart_notice_logged = 0;
+      else if (!pal_restart_notice_logged)
+      {
+         LOG_INF("[VIDEO] PAL option change to %s takes effect on restart\n",
+                 var.value);
+         pal_restart_notice_logged = 1;
+      }
    }
 
    var.key = "virtualjaguar_memory_track";
@@ -3321,6 +3921,22 @@ static void check_variables(void)
    }
    else
       JGDSetMode(JGD_MODE_AUTO);
+
+   /* GameDrive SD card (#783): a host folder acting as the card.  Access
+    * can change live -- turning it off closes every open handle. */
+   var.key = "virtualjaguar_jgd_sd";
+   var.value = NULL;
+   if (get_variable_pertitle(&var) && var.value)
+   {
+      if (strcmp(var.value, "disabled") == 0)
+         JGDFSSetAccess(JGDFS_ACCESS_OFF);
+      else if (strcmp(var.value, "readonly") == 0)
+         JGDFSSetAccess(JGDFS_ACCESS_READONLY);
+      else
+         JGDFSSetAccess(JGDFS_ACCESS_READWRITE);
+   }
+   else
+      JGDFSSetAccess(JGDFS_ACCESS_READWRITE);
 
    var.key = "virtualjaguar_cd_bios_type";
    var.value = NULL;
@@ -3541,6 +4157,14 @@ static void check_variables(void)
                                        + 0.5));
 
    update_option_visibility();
+
+   /* Option explanations (#841): re-push the sublabels only when this
+    * option change altered the amendment set.  Not on the load path, which
+    * calls it once at the end when blit-memo is resolved (see
+    * perf_warn_idle_skip_suppressed above), and never from the
+    * update-display callback. */
+   if (content_loaded)
+      explain_update();
 }
 
 /* Enhancement profile (P9) runtime demotion: the 'auto' watch measured a
@@ -4411,7 +5035,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
    info->geometry.base_height  = game_height;
    /* Hi-res: the maxima scale by the (load-time-fixed) internal
     * resolution factor; shadowHiresN is 1 when the option is off. */
-   info->geometry.max_width    = 652 * shadowHiresN; // Highest value encountered during testing
+   info->geometry.max_width    = TOM_MAX_VIDEO_WIDTH * shadowHiresN; /* PWIDTH=2 width of the visible window (#1191) */
    /* Must bound every height the core can emit, not the nominal active
     * display.  VDB/VDE are game-programmable, so a title can open a window
     * taller than the nominal 240 NTSC lines (yarc programs VDB=25/VDE=507 =
@@ -4646,6 +5270,51 @@ bool retro_serialize(void *data, size_t size)
       STATE_SAVE_VAR(buf, disc_index);
    }
 
+   /* v15 (extended in place, #787): HLE CD streaming state -- the
+    * in-flight CD_read the HLE BIOS delivers at drive rate, plus its
+    * CD_poll bookkeeping.  Outside the blob, a rollback replayed frames
+    * against a transfer that had already advanced (run-ahead divergence
+    * on every HLE CD title measured mid-stream).
+    *
+    * STRICTLY LAST, after the disc identity: appending keeps every older
+    * blob loadable, and the chunk's own magic word tells a pre-#787 v15
+    * blob (zero-filled tail) from one that carries it. */
+   /* Check room BEFORE writing (Kimi review on #803): the chunk is ~2.4 KB
+    * and the size check below only runs after the bytes are already out. */
+   if ((size_t)(buf - start) + JaguarCDHLEStateSize() > STATE_SIZE)
+      return false;
+   buf += JaguarCDHLEStateSave(buf);
+
+   /* v16 (#804): real-BIOS CD path.  Two trailing chunks, each behind its
+    * own magic word: the boot-stub-injected flag (jagcd_bios.c) and the
+    * CD drive-timing statics (cdrom.c: FIFO refill accumulator, IRQ edge
+    * detector).  Outside the blob, run-ahead replayed a real-BIOS load
+    * against a flag/phase the replay had already advanced (Hover Strike,
+    * warmup 400: video diverged 44 frames after the rollback).
+    *
+    * STRICTLY LAST, after the HLE chunk: appending keeps every v15 and
+    * older blob loadable.  Room is checked BEFORE writing, as above. */
+   if ((size_t)(buf - start) + JaguarCDBiosStateSize() > STATE_SIZE)
+      return false;
+   buf += JaguarCDBiosStateSave(buf);
+
+   if ((size_t)(buf - start) + CDROMStateExtSize() > STATE_SIZE)
+      return false;
+   buf += CDROMStateExtSave(buf);
+
+   /* v16, extended in place (#800): the sticky "blitter hung" flag -- a
+    * blit hardware never finishes leaves the blitter busy until reset.
+    * Its own magic ("BLH1"), STRICTLY after CDX1; room checked first. */
+   if ((size_t)(buf - start) + BlitterHungStateSize() > STATE_SIZE)
+      return false;
+   buf += BlitterHungStateSave(buf);
+
+   /* v17 (#783): GameDrive SD-card handles ("JGF1") -- card-relative path,
+    * access and position per open file/dir.  STRICTLY after BLH1. */
+   if ((size_t)(buf - start) + JGDFSStateSize() > STATE_SIZE)
+      return false;
+   buf += JGDFSStateSave(buf);
+
    written = (size_t)(buf - start);
    if (written > STATE_SIZE)
       return false;
@@ -4878,6 +5547,41 @@ bool retro_unserialize(const void *data, size_t size)
          disk_index = disc_index;
    }
 
+   /* v15 (extended in place, #787): HLE CD streaming state -- see the
+    * matching save comment.  Older layouts end before it; a v15 blob
+    * written before #787 ends with a zero-filled tail, which the chunk's
+    * magic word rejects.  Either way the in-flight transfer is dropped
+    * rather than inherited from whatever this session was doing. */
+   if (version >= STATE_VERSION_HLE_CD_STREAM)
+      buf += JaguarCDHLEStateLoad(buf);
+   else
+      JaguarCDHLEStateReset();
+
+   /* v16 (#804): real-BIOS CD chunks -- see the matching save comment.
+    * v15 and older end before them.  For those the live session's values
+    * are LEFT ALONE, exactly as v3.7.0 did: users save mid-game, after the
+    * boot stub is in, so forcing "not injected" would re-arm the $005E40
+    * GPU-magic stomp (and the $050176 re-injection) over the game's own
+    * RAM -- corrupting a state that loads fine today.  A fresh core holds
+    * the defaults anyway. */
+   if (version >= STATE_VERSION_BIOS_CD_BOOT)
+   {
+      buf += JaguarCDBiosStateLoad(buf);
+      buf += CDROMStateExtLoad(buf);
+      /* #800: hung-blitter chunk.  A v16 blob written before it existed
+       * ends in the zero-filled tail here: wrong magic -> not hung. */
+      buf += BlitterHungStateLoad(buf);
+   }
+   else
+      BlitterHungStateReset();   /* older states: not hung */
+
+   /* v17 (#783): GameDrive SD handles.  Older states carry none, so every
+    * handle closes (a missing magic does the same). */
+   if (version >= STATE_VERSION_JGD_SD)
+      buf += JGDFSStateLoad(buf);
+   else
+      JGDFSCloseAll();
+
    /* tomRam8 was restored raw above; recompute the DRAM/refresh timing
     * that bus_arbiter derives from MEMCON1/MEMCON2 so it matches the
     * loaded state (dram_row_miss/rom_clocks/dram_refresh_clks from
@@ -4964,6 +5668,24 @@ static bool has_extension(const char *path, const char *ext)
 #define CD_BIOS_CRC_RETAIL 0x687068D5u
 #define CD_BIOS_CRC_DEV    0x55A0669Cu
 
+/* Path of the external BIOS file the last successful try_load_*() accepted,
+ * for the VJ_EVT_BIOS_STAGED event.  Overwritten on every success, read only
+ * straight after one, so it needs no reset. */
+static char last_bios_path[4096];
+
+/* Tell an answering frontend (the standalone app) which BIOS image the core
+ * is about to run, and where it came from.  One never-taken branch under
+ * RetroArch.  src: VJ_BIOS_SRC_*; name: file path or built-in image name. */
+static void bios_staged_event(unsigned role, const uint8_t *img,
+                              unsigned len, unsigned src, const char *name)
+{
+   if (!VJExtActive())
+      return;
+   VJExtEmit(VJ_EVT_BIOS_STAGED, role,
+             (unsigned)crc32_calcCheckSum((unsigned char *)img, len),
+             src, 0, name);
+}
+
 /* Try to load a 256 KB CD BIOS image from the given path.
  * Returns true on success and sets cd_bios_loaded_externally.
  * A file that exists but fails validation bumps *rejected so the
@@ -5000,6 +5722,7 @@ static bool try_load_cd_bios_file(const char *path, int *rejected)
       return false;
    }
    rfclose(f);
+   snprintf(last_bios_path, sizeof(last_bios_path), "%s", path);
 
    /* Known dumps are accepted by checksum, no header check needed. */
    crc = (uint32_t)crc32_calcCheckSum(external_cd_bios, 0x40000);
@@ -5147,31 +5870,60 @@ static bool load_external_cd_bios(void)
    return false;
 }
 
-/* Stage the CD BIOS for the real-BIOS boot path: prefer an external ROM
- * file from the system directory (users may carry a different BIOS
- * revision), else fall back to an embedded CD BIOS so real-BIOS boot
- * works with zero files.  Which embedded image is used follows the
- * 'CD BIOS Type' option: retail (default) or the developer BIOS, which
- * skips some of the retail BIOS's disc checks.
+/* Stage the CD BIOS for the real-BIOS boot path.  Order:
+ *   1. the file an answering frontend names (VJ_ENV_GET_BIOS_PATH) -- the
+ *      standalone app's "use this BIOS"; validated like any external file;
+ *   2. an external ROM file from the system directory (users may carry a
+ *      different BIOS revision);
+ *   3. an embedded CD BIOS, so real-BIOS boot works with zero files.  Which
+ *      embedded image is used follows the 'CD BIOS Type' option: retail
+ *      (default) or the developer BIOS, which skips some of the retail
+ *      BIOS's disc checks.
  *
- * An external file always wins over both — it is the user explicitly
- * supplying a revision, so the type selection does not override it. */
+ * Under RetroArch step 1 does not exist.  An external file always wins over
+ * the embedded images -- it is the user explicitly supplying a revision, so
+ * the type selection does not override it. */
 static void stage_cd_bios(void)
 {
+   char fpath[4096];
+   int  rejected = 0;
+
+   if (VJExtBiosPath(VJ_BIOS_CD, fpath, sizeof(fpath)))
+   {
+      if (try_load_cd_bios_file(fpath, &rejected))
+      {
+         bios_staged_event(VJ_BIOS_CD, external_cd_bios, 0x40000,
+                           VJ_BIOS_SRC_FRONTEND, fpath);
+         return;
+      }
+      LOG_WRN("[CD-BIOS] the frontend-selected CD BIOS %s is unusable "
+              "(missing, not exactly 262144 bytes, or not a CD BIOS); "
+              "searching the system directory instead\n", fpath);
+      VJExtEmit(VJ_EVT_BIOS_REJECTED, VJ_BIOS_CD, 0, 0, 0, fpath);
+   }
+
    if (load_external_cd_bios())
+   {
+      bios_staged_event(VJ_BIOS_CD, external_cd_bios, 0x40000,
+                        VJ_BIOS_SRC_SYSTEM, last_bios_path);
       return;
+   }
 
    if (vjs.cdBiosType == CDBIOS_DEV)
    {
       memcpy(external_cd_bios, jaguarDevCDBootROM, 0x40000);
       cd_bios_loaded_externally = true;
       LOG_INF("[CD-BIOS] using embedded developer CD BIOS\n");
+      bios_staged_event(VJ_BIOS_CD, external_cd_bios, 0x40000,
+                        VJ_BIOS_SRC_BUILTIN, "developer CD BIOS");
       return;
    }
 
    memcpy(external_cd_bios, jaguarCDBootROM, 0x40000);
    cd_bios_loaded_externally = true;
    LOG_INF("[CD-BIOS] using embedded retail CD BIOS\n");
+   bios_staged_event(VJ_BIOS_CD, external_cd_bios, 0x40000,
+                     VJ_BIOS_SRC_BUILTIN, "retail CD BIOS");
 }
 
 static void cart_bios_type_from_path(const char *path)
@@ -5280,6 +6032,7 @@ static bool try_load_cart_boot_rom_file(const char *path)
               path, (unsigned)crc);
    LOG_INF("[BOOT] external cart boot ROM %s: %s (crc %08x)\n",
            path, name, (unsigned)crc);
+   snprintf(last_bios_path, sizeof(last_bios_path), "%s", path);
    return true;
 }
 
@@ -5343,15 +6096,40 @@ static void stage_cart_boot_rom(void)
    RFILE *f;
    char path[4096];
 
+   /* A file the frontend named (VJ_ENV_GET_BIOS_PATH) beats everything below,
+    * 'Cart BIOS Type' included: it is an explicit pick of one image.  It only
+    * matters when the boot ROM actually runs (BIOS (Cartridges) = Real, a
+    * GPU-only cart, or a no-content boot), but staging it is harmless when
+    * it does not.  Anything but exactly 128 KB is refused and we carry on. */
+   if (VJExtBiosPath(VJ_BIOS_CART_BOOT, path, sizeof(path)))
+   {
+      if (try_load_cart_boot_rom_file(path))
+      {
+         bios_staged_event(VJ_BIOS_CART_BOOT, jagMemSpace + 0xE00000, 0x20000,
+                           VJ_BIOS_SRC_FRONTEND, path);
+         return;
+      }
+      LOG_WRN("[BOOT] the frontend-selected cart boot ROM %s is unusable "
+              "(missing or not exactly 131072 bytes); using the usual "
+              "search instead\n", path);
+      VJExtEmit(VJ_EVT_BIOS_REJECTED, VJ_BIOS_CART_BOOT, 0, 0, 0, path);
+   }
+
    if (vjs.biosType == BT_CUSTOM)
    {
       if (load_external_cart_boot_rom())
+      {
+         bios_staged_event(VJ_BIOS_CART_BOOT, jagMemSpace + 0xE00000, 0x20000,
+                           VJ_BIOS_SRC_SYSTEM, last_bios_path);
          return;
+      }
 
       LOG_WRN("[BOOT] Custom cart boot ROM selected but no usable file "
               "found -- falling back to embedded Series K\n");
       memcpy(jagMemSpace + 0xE00000, jaguarBootROM, 0x20000);
       LOG_INF("[BOOT] cart boot ROM: Series K (fallback)\n");
+      bios_staged_event(VJ_BIOS_CART_BOOT, jagMemSpace + 0xE00000, 0x20000,
+                        VJ_BIOS_SRC_BUILTIN, "Series K boot ROM");
       return;
    }
 
@@ -5371,6 +6149,8 @@ static void stage_cart_boot_rom(void)
          {
             rfclose(f);
             LOG_INF("[BOOT] using external Model-M boot ROM %s\n", path);
+            bios_staged_event(VJ_BIOS_CART_BOOT, jagMemSpace + 0xE00000,
+                              0x20000, VJ_BIOS_SRC_SYSTEM, path);
             return;
          }
          rfclose(f);
@@ -5380,6 +6160,10 @@ static void stage_cart_boot_rom(void)
    memcpy(jagMemSpace + 0xE00000, src, 0x20000);
    LOG_INF("[BOOT] cart boot ROM: %s\n",
          (vjs.biosType == BT_M_SERIES) ? "Model M" : "Series K");
+   bios_staged_event(VJ_BIOS_CART_BOOT, jagMemSpace + 0xE00000, 0x20000,
+                     VJ_BIOS_SRC_BUILTIN,
+                     (vjs.biosType == BT_M_SERIES) ? "Model M boot ROM"
+                                                   : "Series K boot ROM");
 }
 
 /* Fill the entire framebuffer allocation with opaque black.
@@ -5425,6 +6209,41 @@ typedef enum
 /* Defined below, next to retro_load_game: the disk-control insert path
  * and the load path share it (#651). */
 static disc_boot_status open_disc_and_resolve_boot(const char *path);
+
+/* Per-title DB key for a disc (issue #747): CRC32 of its boot stub.
+ * Probes the image on its own -- open, extract, close -- so it can run
+ * BEFORE the option reads on the load path (check_variables() and the
+ * internal-resolution latch both precede open_disc_and_resolve_boot()),
+ * giving disc rows the same reach as cart rows.  The close leaves CDIntf
+ * exactly as an unopened drive; open_disc_and_resolve_boot() reopens.
+ * No image or no extractable stub (audio-only, damaged CDI V2 rip) is
+ * simply "no key".  The CRC is logged either way so a row author can take
+ * the key straight from the RetroArch log. */
+static void titledb_probe_disc(const char *path)
+{
+   static uint8_t stub[600 * 1024];   /* same bound as jagcd_hle.c */
+   uint32_t load_addr = 0, length = 0, crc = 0;
+
+   if (path && path[0] && CDIntfOpenImage(path))
+   {
+      if (CDIntfExtractBootStub(stub, sizeof(stub), &load_addr, &length)
+          && length > 0)
+         crc = (uint32_t)crc32_calcCheckSum(stub, (unsigned int)length);
+      CDIntfCloseImage();
+      CDIntfClearLastReadVirtualPregap();
+   }
+
+   TitleDBSetDisc(crc);
+   if (crc == 0)
+      LOG_INF("[titledb] disc has no extractable boot stub -- no per-title "
+              "key\n");
+   else if (TitleDBTitleName())
+      LOG_INF("[titledb] disc boot stub CRC32 $%08X: %s\n",
+              (unsigned)crc, TitleDBTitleName());
+   else
+      LOG_INF("[titledb] disc boot stub CRC32 $%08X: no per-title entry\n",
+              (unsigned)crc);
+}
 
 /* ---------------------------------------------------------------------
  * Disk control callbacks (#651)
@@ -5495,6 +6314,13 @@ static bool disk_set_eject_state(bool ejected)
    saved_cd_mode = jaguar_cd_mode;
    memcpy(saved_path, cd_image_path, sizeof(saved_path));
 
+   /* Per-title DB (#747): key the new disc, then re-read the options so a
+    * disc row (cd_boot_mode above all) reaches the boot resolution below.
+    * Nothing else re-runs check_variables() on an insert.  Load-latched
+    * options keep their load-time value, exactly as for a user change. */
+   titledb_probe_disc(disk_image_path[disk_index]);
+   check_variables();
+
    st = open_disc_and_resolve_boot(disk_image_path[disk_index]);
 
    /* NOT a bare JaguarReset(): bios_boot() copies the CD BIOS to $800000
@@ -5526,6 +6352,10 @@ static bool disk_set_eject_state(bool ejected)
       bootConfig     = saved_boot;
       jaguar_cd_mode = saved_cd_mode;
       memcpy(cd_image_path, saved_path, sizeof(cd_image_path));
+      /* Back to the previous disc's per-title row (#747), before the
+       * reopen below -- the probe closes the image it opens. */
+      titledb_probe_disc(cd_image_path[0] != '\0' ? cd_image_path : NULL);
+      check_variables();
       if (cd_image_path[0] != '\0' && !CDIntfOpenImage(cd_image_path))
          LOG_ERR("[CD] disk control: could not reopen the previous disc "
                  "either -- the drive is now empty\n");
@@ -5534,6 +6364,16 @@ static bool disk_set_eject_state(bool ejected)
               "restored\n");
       return false;                   /* disk_ejected stays true */
    }
+
+   /* The boot just reset RAM, which wipes the Memory Track NVM BIOS module
+    * (the '_NVM' cookie + dispatcher stub) that no-content load installed.
+    * retro_load_game and retro_reset reinstall it after their boot for the
+    * same reason; without this, a game started by an insert sees the Memory
+    * Track cart but no NVM BIOS behind it, so the saves #810 exposes would
+    * never be written (#810). */
+   NVMBiosReset();
+   if (jaguarMemTrackInserted)
+      NVMBiosInstall();
 
    LOG_INF("[CD] disk control: inserted '%s', booting via '%s'\n",
            cd_image_path,
@@ -5902,7 +6742,13 @@ bool retro_load_game(const struct retro_game_info *info)
                  "docs/rom-patches.md)\n", (unsigned)TitleDBContentCRC());
    }
    else
+   {
       TitleDBSetContent(NULL, 0);
+      /* Disc rows (#747) are keyed by boot-stub CRC, never by hashing the
+       * image -- see titledb_probe_disc(). */
+      if (is_cd_content)
+         titledb_probe_disc(info->path);
+   }
 
    /* Texture dump (#369): dumps land under the system directory, keyed
     * by the content CRC the DB just latched.  The path is set here once
@@ -5926,6 +6772,28 @@ bool retro_load_game(const struct retro_game_info *info)
          ShadowFBSetEnabled(1);
    }
 
+   /* GameDrive SD card root (#783): <save dir>/jaggd-sd, falling back to
+    * the system directory.  Created lazily on first use.  A frontend that
+    * bypasses libretro.c (Provenance) calls JGDFSSetRoot itself. */
+   {
+      const char *sd_base = NULL;
+      char sd_root[1024];
+      if (!(environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &sd_base)
+            && sd_base && sd_base[0]))
+      {
+         sd_base = NULL;
+         if (!(environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &sd_base)
+               && sd_base && sd_base[0]))
+            sd_base = NULL;
+      }
+      if (sd_base
+          && strlcpy(sd_root, sd_base, sizeof(sd_root)) < sizeof(sd_root)
+          && strlcat(sd_root, "/jaggd-sd", sizeof(sd_root)) < sizeof(sd_root))
+         JGDFSSetRoot(sd_root);
+      else
+         JGDFSSetRoot(NULL);
+   }
+
    /* Raw gate read (never through get_variable_pertitle()) so the hires
     * read just below -- which runs before check_variables() -- is already
     * gated correctly even on a frontend that hasn't called
@@ -5945,6 +6813,8 @@ bool retro_load_game(const struct retro_game_info *info)
     * before check_variables() and already consults the profile. */
    enhancement_profile_reset();
    enhancement_profile_read();
+   /* Option explanations (#841): this load observes its own presets. */
+   explain_reset(0);
 
    /* Enhancement-hook gate (issue #370), latched HERE and nowhere else.
     * Read raw for the same reason the gate above is: otherwise a DB row
@@ -6051,6 +6921,8 @@ bool retro_load_game(const struct retro_game_info *info)
             && strcmp(timeout_var.value, "off") != 0)
       {
          int parsed_timeout = atoi(timeout_var.value);
+         if (parsed_timeout > 3600)
+            parsed_timeout = 3600;   /* free-form value: one hour is plenty */
          if (parsed_timeout > 0)
             halt_timeout_seconds = parsed_timeout;
       }
@@ -6265,28 +7137,48 @@ bool retro_load_game(const struct retro_game_info *info)
        * memcpys the staged BIOS, takes the run address from $800404 and
        * resets -- so the BIOS comes up on its own insert-disc screen with
        * zero files present. */
-      stage_cd_bios();
+      if (VJExtBootTarget() == VJ_BOOT_CART_BOOT_ROM)
+      {
+         /* An answering frontend (the standalone app's "Boot" on a cart boot
+          * ROM) asked for the other no-content boot: the cartridge boot ROM
+          * against an empty slot -- cd_boot_strategy_none, the pre-#726
+          * behaviour.  The boot ROM shows its animation and then sits, like a
+          * Jaguar with nothing in the slot.  No CD unit, so no Memory Track
+          * (it plugs into the CD unit) and jaguar_cd_mode stays false.
+          * Nothing here runs under RetroArch: it never answers HELLO. */
+         vjs.useJaguarBIOS          = true;
+         bootConfig.isCDGame        = false;
+         bootConfig.showBootROM     = true;
+         bootConfig.cdBiosAvailable = false;
+         bootConfig.strategy        = &cd_boot_strategy_none;
+         LOG_INF("[BOOT] no-content boot: cartridge boot ROM, empty slot "
+                 "(frontend request)\n");
+      }
+      else
+      {
+         stage_cd_bios();
 
-      /* The CD unit is attached -- that is WHY the BIOS is running -- so
-       * this is CD mode with nothing in the tray, not cartridge mode.
-       * Both flags mirror open_disc_and_resolve_boot(); only the disc is
-       * missing.  Without them a machine sitting in the CD BIOS gets the
-       * options menu inverted against it (update_option_visibility() keys
-       * both gates off jaguar_cd_mode, so CD Boot Mode / CD BIOS Type
-       * would be HIDDEN and the cartridge-BIOS option shown), and the
-       * Memory Track cart -- which plugs into the CD unit and is present
-       * whether or not a disc is -- would stay absent until the first
-       * insert.  Safe with no disc: the three disc-identity accessors
-       * return zero when nothing is mounted (see the savestate chunk),
-       * and the MT save-buffer paths only touch mtMem. */
-      jaguar_cd_mode             = true;
-      jaguarMemTrackInserted     = opt_memory_track;
+         /* The CD unit is attached -- that is WHY the BIOS is running -- so
+          * this is CD mode with nothing in the tray, not cartridge mode.
+          * Both flags mirror open_disc_and_resolve_boot(); only the disc is
+          * missing.  Without them a machine sitting in the CD BIOS gets the
+          * options menu inverted against it (update_option_visibility() keys
+          * both gates off jaguar_cd_mode, so CD Boot Mode / CD BIOS Type
+          * would be HIDDEN and the cartridge-BIOS option shown), and the
+          * Memory Track cart -- which plugs into the CD unit and is present
+          * whether or not a disc is -- would stay absent until the first
+          * insert.  Safe with no disc: the three disc-identity accessors
+          * return zero when nothing is mounted (see the savestate chunk),
+          * and the MT save-buffer paths only touch mtMem. */
+         jaguar_cd_mode             = true;
+         jaguarMemTrackInserted     = opt_memory_track;
 
-      vjs.useJaguarBIOS          = true;
-      bootConfig.isCDGame        = false;
-      bootConfig.showBootROM     = true;
-      bootConfig.cdBiosAvailable = true;
-      bootConfig.strategy        = &cd_boot_strategy_bios;
+         vjs.useJaguarBIOS          = true;
+         bootConfig.isCDGame        = false;
+         bootConfig.showBootROM     = true;
+         bootConfig.cdBiosAvailable = true;
+         bootConfig.strategy        = &cd_boot_strategy_bios;
+      }
    }
    else
    {
@@ -6384,7 +7276,8 @@ bool retro_load_game(const struct retro_game_info *info)
     * Cart ROM is not serialized and JaguarReset() never touches it, so
     * this never needs re-applying -- not after retro_reset(), not after
     * unserialize. */
-   TitleHookApplyROM();
+   if (TitleHookApplyROM() > 0)
+      JaguarMirrorCart();   /* the repeats of a 1/2/4 MB cart carry the patch (#851) */
 
    /* Advertise the Jaguar memory map so frontends (RetroArch, etc.) can
     * resolve emulated addresses to host buffers. Required for rcheevos.
@@ -6419,6 +7312,12 @@ bool retro_load_game(const struct retro_game_info *info)
    content_loaded = true;
    no_game_active = (info == NULL);
    update_option_visibility();
+   /* The app's debug interface may peek/poke from here on. */
+   VJDebugSetLoaded(1);
+
+   /* Every option is resolved (and blit-memo can finally tell cart from
+    * CD): tell the player which settings the core chose for them (#841). */
+   explain_update();
 
    /* Memory Track NVM BIOS module: on hardware the CD BIOS boot installs
     * it in RAM before the game runs; do the same after the boot strategy
@@ -6516,6 +7415,7 @@ void retro_unload_game(void)
     * an address that means nothing in the next title -- never lingers
     * into the next load. Re-latch the gate from the next load's option
     * instead of carrying this session's state forward. */
+   VJDebugReset();   /* drop an attached app host, the OP snapshot and the blit log */
    GDBSockClose();
    GDBTargetClose();
    gdb_stub_reset();
@@ -6530,6 +7430,9 @@ void retro_unload_game(void)
     * are title-scoped like everything above -- the next load re-evaluates
     * from scratch. */
    enhancement_profile_reset();
+   /* Option explanations (#841): forget this title's notes and put the
+    * original option definitions back in the frontend. */
+   explain_reset(1);
    /* Widescreen (#530) is title-scoped like everything above and was
     * missed when it landed (#605).  iOS never dlcloses the core, so
     * leaving these set lets a 16:9 title hand its aspect ratio to the
@@ -6552,7 +7455,7 @@ void retro_unload_game(void)
    enable_alt_inputs = false;
    content_loaded = false;
    show_cd_options = true;
-   show_cart_bios_option = true;
+   show_cart_options = true;
 }
 
 unsigned retro_get_region(void)
@@ -6627,14 +7530,38 @@ static void eeprom_unpack_save_buf(void)
       memcpy(mtMem, eeprom_save_buf + MT_SAVE_OFFSET, MT_SAVE_SIZE);
 }
 
+/* Does this session have anything for the frontend to persist?
+ *
+ * Only a no-content boot can answer no.  There, "no cartridge" used to mean
+ * "no save media" (#646: don't hand frontends a meaningless .srm for a bare
+ * BIOS), but #726 changed what a no-content boot IS: it comes up in the CD
+ * BIOS with the CD unit attached and the Memory Track cart plugged in from
+ * frame 0.  The Memory Track is real, writable save media whether or not a
+ * disc is mounted, so the answer follows it (#810).
+ *
+ * Deliberately NOT keyed on a disc being mounted.  libretro has no "save RAM
+ * changed" notification: frontends size the buffer and copy the .srm into it
+ * once, right after retro_load_game (RetroArch also sizes its autosave once,
+ * at init), and only re-query at shutdown.  Exposing the buffer for the first
+ * time after an insert would therefore be a write without a load -- the
+ * session's saves hit disk but are never read back, and each session blindly
+ * overwrites the last one's file.  So the answer has to be right at the FIRST
+ * query, which is why it keys on the Memory Track and nothing that can change
+ * later.  With the Memory Track disabled a no-content session keeps
+ * reporting nothing, and an inserted disc does not change that. */
+static bool save_ram_available(void)
+{
+   return !no_game_active || jaguarMemTrackInserted;
+}
+
 void *retro_get_memory_data(unsigned type)
 {
    if (type == RETRO_MEMORY_SYSTEM_RAM)
       return jaguarMainRAM;
    if (type == RETRO_MEMORY_SAVE_RAM)
    {
-      /* No-content boot (#646): no cartridge means no EEPROM chip. */
-      if (no_game_active)
+      /* No-content boot with no Memory Track and no disc (#646, #810). */
+      if (!save_ram_available())
          return NULL;
       /* Memory Track cart uses 128K NVRAM directly */
       if (jaguarMainROMCRC32 == 0xFDF37F47)
@@ -6655,10 +7582,9 @@ size_t retro_get_memory_size(unsigned type)
       return 0x200000;
    if (type == RETRO_MEMORY_SAVE_RAM)
    {
-      /* No-content boot (#646): no cartridge means no EEPROM chip -- report
-       * zero so frontends don't create a meaningless .srm for a bare BIOS
-       * session. */
-      if (no_game_active)
+      /* No-content boot with no Memory Track and no disc (#646, #810):
+       * nothing to persist, so don't create a meaningless .srm. */
+      if (!save_ram_available())
          return 0;
       if (jaguarMainROMCRC32 == 0xFDF37F47)
          return MT_SAVE_SIZE;
@@ -6684,6 +7610,12 @@ void retro_init(void)
     * that reaches a device we cannot attach a profiler to -- everything in
     * docs/profiling.md is host-side.  Inert when the frontend declines. */
    VJPerfInit(environ_cb);
+
+   /* Private core -> frontend event channel (src/core/vj_frontend_ext.h).
+    * One HELLO per init; any frontend that does not know it (RetroArch,
+    * everything else) answers false and the channel stays off for the
+    * session, so VJExtEmit() is a single never-taken branch there. */
+   VJExtInit(environ_cb, CORE_VERSION);
 
    if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
       libretro_supports_bitmasks = true;
@@ -6790,6 +7722,10 @@ void retro_deinit(void)
     * the same numbers in its UI, but a log line is what can actually be
     * retrieved from a locked-down tvOS box. */
    VJPerfDeinit();
+
+   /* iOS never dlcloses the core: drop the frontend-extension latch so the
+    * next session re-negotiates instead of inheriting this one's answer. */
+   VJExtDeinit();
 
    /* Belt-and-suspenders: shut down emulator subsystems if the frontend
     * calls deinit without unload first (videoBuffer != NULL means a game
@@ -6966,6 +7902,7 @@ void retro_deinit(void)
    /* GDB stub (#652): belt-and-suspenders, matching retro_unload_game() --
     * a frontend that calls deinit without unload first must not leave a
     * listener bound, or a breakpoint armed, past process teardown. */
+   VJDebugReset();   /* drop an attached app host, the OP snapshot and the blit log */
    GDBSockClose();
    GDBTargetClose();
    gdb_stub_reset();
@@ -6980,6 +7917,9 @@ void retro_deinit(void)
     * itself is re-read on the next load. */
    enhancement_profile_reset();
    enhancement_profile_opt = 0;
+   /* Option explanations (#841): static reset only -- option_defs_us is
+    * never mutated, so nothing needs restoring in a dying core. */
+   explain_reset(2);
    /* Widescreen (#530/#605): same per-load re-arm as above. */
    widescreen_reset();
 
@@ -7000,7 +7940,8 @@ void retro_deinit(void)
    enable_alt_inputs = false;
    content_loaded = false;
    show_cd_options = true;
-   show_cart_bios_option = true;
+   show_cart_options = true;
+   option_display_supported = -1;
 #ifdef VJ_TRACE
    /* Belt-and-suspenders, matching retro_unload_game() -- see vjt_frame's
     * decl. */
@@ -7252,6 +8193,22 @@ void retro_run(void)
    JLinkFrameTick();
    JLinkPoll();
    UARTPoll();
+   {
+      /* Link health line, about every 5 s while a link carries traffic
+       * (the only way to read these numbers on iOS, which has no env). */
+      char link_stats[256];
+      if (JLinkStatsPoll(link_stats, sizeof(link_stats)))
+      {
+         LOG_INF("[NETLINK] %s\n", link_stats);
+         if (VJExtActive())
+         {
+            unsigned st_hops, st_hop_x100, st_slipped, st_timeouts;
+            JLinkStatsLast(&st_hops, &st_hop_x100, &st_slipped, &st_timeouts);
+            VJExtEmit(VJ_EVT_LINK_STATS, st_hops, st_hop_x100, st_slipped,
+                      st_timeouts, NULL);
+         }
+      }
+   }
 
    /* Host-side voice chat (#485): capture/gate/send. Never touches the
     * emulated UART. PTT is read from the keyboard device.  Re-evaluate
@@ -7322,12 +8279,27 @@ void retro_run(void)
                                                              : "jaglink");
             netlink_osd("Jaguar link connected (%s)",
                         netlink_device_label(JLinkDevice()));
+            if (VJExtActive())
+            {
+               char peer_desc[160];
+               if (JLinkMode() == JLINK_MODE_TCP_CLIENT)
+                  snprintf(peer_desc, sizeof(peer_desc), "%s %s",
+                           netlink_mode_name(JLinkMode()), JLinkGetTCPHost());
+               else
+                  snprintf(peer_desc, sizeof(peer_desc), "%s",
+                           netlink_mode_name(JLinkMode()));
+               VJExtEmit(VJ_EVT_LINK_UP,
+                         JLinkDevice() == JLINK_DEVICE_VOICEMODEM ? 1u : 0u,
+                         0, 0, 0, peer_desc);
+            }
          }
          else if (netlink_was_up == 1)
          {
             LOG_WRN("[NETLINK] link DOWN (%s) -- peer disconnected\n",
                     netlink_mode_name(JLinkMode()));
             netlink_osd("Jaguar link lost");
+            VJExtEmit(VJ_EVT_LINK_DOWN, 0, 0, 0, 0,
+                      netlink_mode_name(JLinkMode()));
          }
          else
             LOG_INF("[NETLINK] %s open, waiting for peer...\n",
@@ -7353,10 +8325,14 @@ void retro_run(void)
                     "(link timing bug reports are only valid at Off)\n",
                     curSpeedup);
             netlink_osd("Link speed: auto (%ux)", curSpeedup);
+            VJExtEmit(VJ_EVT_WIRE_SPEED, curSpeedup, 1, 0, 0, NULL);
          }
          else if (netlink_was_speedup > 1)
+         {
             LOG_INF("[NETLINK] wire speed back to stock (link dropped, "
                     "option changed, or peer no longer confirmed)\n");
+            VJExtEmit(VJ_EVT_WIRE_SPEED, 1, 0, 0, 0, NULL);
+         }
          netlink_was_speedup = curSpeedup;
       }
    }
@@ -7414,6 +8390,13 @@ void retro_run(void)
                                                             : BUFPAL) / 2);
       VoiceChatMixInto(sampleBuffer, pairs);
    }
+   /* Netlink reply-wait: the emulation work for this frame is done.  Tell
+    * jlink BEFORE the frontend calls below -- audio_batch_cb blocks when
+    * the frontend's audio buffer is full (audio sync) and video_cb may
+    * block on vsync, and neither is emulation cost (see JLinkFrameEnd). */
+   if (JLinkMode() != JLINK_MODE_DISABLED)
+      JLinkFrameEnd(JaguarGetFieldRateHz());
+
    SoundCallback(NULL, sampleBuffer, vjs.hardwareTypeNTSC == 1 ? BUFNTSC : BUFPAL);
 
    /* Give every presented row defined content.
@@ -7510,6 +8493,10 @@ void retro_run(void)
     * run unconditionally. */
    CrashDetectFrameTick(tomSkipVideoPresent ? NULL : videoBuffer,
                          (unsigned)game_width, (unsigned)game_height);
+
+   /* Frames since content load, for the app's debug interface
+    * (src/debug/vjdebug.c): a plain increment, read only by it. */
+   vjDebugFrame++;
 
    /* Memory Track SRAM: one 128 KB pack per dirty frame, after emulation
     * so frontends that cache the SAVE_RAM pointer see this frame's writes.

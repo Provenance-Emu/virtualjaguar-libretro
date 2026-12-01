@@ -81,12 +81,13 @@ fundamental encoding mistakes that masked dozens of test failures
 as "real emulator bugs":
 
 1. **TOM_INT1 byte order**: I had the IRQ enable mask in the high
-   byte; per src/tom/tom.c it's the *low* byte.  Fixing this
+   byte; per JTRM Rev 8 p.16 the enables are bits 0-4 (the *low*
+   byte; bits 8-12 are the pending-clear bits).  Fixing this
    recovered every IRQ-delivery test.
 2. **Blitter command bit positions**: I'd been writing `$0001C000`
    thinking the high nibble was the LFU select, but the actual
-   layout (per src/tom/blitter.c) puts SRCEN at bit 0, DSTEN at
-   bit 3, and the LFU function at bits 21..24.  My encoding was
+   layout (JTRM Rev 8 pp.73-75, same as src/tom/blitter.c) puts SRCEN
+   at bit 0, DSTEN at bit 3, and the LFU function at bits 21..24.  My encoding was
    completely bogus.  Fixing this recovered all the blitter mode
    tests.
 3. **JERRY PIT writable vs readable addresses**: $F10000/$F10002
@@ -525,3 +526,54 @@ Future:
 - Issue #131 -- Doom game logic / demos run 1.5-2x too fast. Will
   be reproduced + bisected once `timing/` and `irq/` tests cover the
   surface.
+
+## Greater-than Z-buffer report (#1046)
+
+`tests/blitter/zmode_gt.s` is an original, bootable test inferred from the
+AtariAge report and the JTRM v8 p.74 inhibit truth table. It checks unsigned
+source Z `$8000` against `$7FFF/$8000/$8001/$FFFF`, verifying both colour and
+Z writes across twelve pixel/phrase, BKGWREN, GOURZ and DSTA2 cases. Pixel
+cases use BKGWREN to avoid the known silicon comparator erratum. It polls
+IDLE with a bounded timeout and reports the failing case/word through the
+standard RAM signature. It is not the reporter's missing reproducer.
+
+```bash
+make -C test/acid tests/blitter/zmode_gt.jag acid_run
+ACID_FAST_BLITTER=disabled test/acid/acid_run ./virtualjaguar_libretro.dylib test/acid/tests/blitter/zmode_gt.jag
+ACID_FAST_BLITTER=enabled test/acid/acid_run ./virtualjaguar_libretro.dylib test/acid/tests/blitter/zmode_gt.jag
+```
+
+`ACID_FAST_BLITTER` defaults to `disabled` (accurate), preserving ordinary
+suite behavior. The core's `test_blitter_cmd` separately covers all eight
+ZMODE combinations in both engines. The current public JaguarDemos pin
+`36afa55` has related Z-buffer sources in `jag_ball/rotatez5.js` and
+`rot5z_mm.js`; those select **less-than** (`1 << 18`), not GT (`1 << 20`).
+
+### GT / DSTA2 reproduction (#1046)
+
+`tests/blitter/zmode_gt_dsta2.s` is a bootable, original reproducer for a
+confirmed fast-blitter defect. It uses A1 X=0, A2 destination X=1, phrase
+addressing, distinct computed-Z lanes `$4000,$8000,$A000,$C000`, and a
+destination Z of `$7000`. GT must reject all three pixels in the strip;
+the unused `$4000` seed belongs to the lane outside it. Before the fix the
+fast engine selected that seed using A1's X, drew an unwanted `$ABCD`
+pixel and reported `observed=$1111ABCD`, `expected=$11111111` at detail 1.
+The accurate engine passes before and after the fix.
+
+The screen is red on failure and green on success. RAM `$100000` retains
+the standard ACID result/detail/observed/expected signature. This ROM uses
+the normal acid header, so run with HLE/direct-cart boot, not retail BIOS
+authentication. No private ROM assets are required.
+
+```sh
+make -C test/acid tests/blitter/zmode_gt_dsta2.jag acid_run
+ACID_FAST_BLITTER=enabled test/acid/acid_run ./virtualjaguar_libretro.dylib test/acid/tests/blitter/zmode_gt_dsta2.jag
+ACID_FAST_BLITTER=disabled test/acid/acid_run ./virtualjaguar_libretro.dylib test/acid/tests/blitter/zmode_gt_dsta2.jag
+```
+
+`test_blitter_cmd` also checks distinct seeds with positive/negative ZINC,
+pixel/phrase destination and source modes, A1/A2 destinations, partial
+phrases and a crossed phrase boundary (32 engine/configuration cases).
+The original AtariAge report has no supplied GT ROM or register setup;
+this reproduces a concrete GT failure, not a verified match to that
+unknown setup.

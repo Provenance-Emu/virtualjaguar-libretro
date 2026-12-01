@@ -79,6 +79,7 @@
 #define OP_LOAD(rs, rd)  DSP_OP(41, (rs), (rd))
 #define OP_ADD(rs, rd)   DSP_OP(0, (rs), (rd))
 #define OP_JR(cc, off)   DSP_OP(53, (off) & 0x1F, (cc))
+#define OP_JUMP(cc, rm)  DSP_OP(52, (rm), (cc))
 
 /* libretro function pointers */
 static void (*p_retro_init)(void);
@@ -107,6 +108,8 @@ static void (*p_DSPExec)(int32_t);
 static void (*p_DSPSetIRQLine)(int, int);
 static bool (*p_DSPIsRunning)(void);
 static void (*p_DSPInit)(void);
+static size_t (*p_DSPStateSave)(uint8_t *);
+static size_t (*p_DSPStateLoad)(const uint8_t *);
 
 /* Stub callbacks */
 static void video_refresh(const void *d, unsigned w, unsigned h, size_t p)
@@ -443,20 +446,34 @@ static void test_int_ena_dispatch(void)
    /* Start the DSP with INT_ENA0 already enabled */
    p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
    p_DSPWriteLong(DSP_FLAGS_ADDR, INT_ENA0, 2);
+   /* That D_FLAGS write is DSP-issued (who=2), so it has a two-slot
+    * retire window (DSP_FLAGS_RETIRE_DELAY) during which the DSP does
+    * not take interrupts; run it out first. */
+   p_DSPExec(2);
 
    pc_before = *p_dsp_pc;
+   p_dsp_reg_bank_0[0] = 0;
 
-   /* Now assert the IRQ line — this should dispatch immediately */
+   /* Assert the IRQ line.  This only latches (#744): the DSP takes the
+    * interrupt itself at its next instruction boundary, so an event
+    * callback never moves the PC on the DSP's behalf. */
    p_DSPSetIRQLine(0, 1);
+
+   if (*p_dsp_pc == pc_before)
+      PASS("IRQ assert latched without moving PC (%08X)", pc_before);
+   else
+      FAIL("IRQ assert vectored synchronously: PC %08X -> %08X", pc_before, *p_dsp_pc);
+
+   /* One DSP step: take the interrupt, then run the handler's first
+    * instruction (moveq #7,r0 at vector 0). */
+   p_DSPExec(1);
 
    pc_after = *p_dsp_pc;
 
-   if (pc_after == DSP_RAM_BASE)
-      PASS("INT_ENA0 + IRQ assert dispatched to vector 0 ($F1B000)");
-   else if (pc_after != pc_before)
-      PASS("INT_ENA0 + IRQ assert changed PC (before=%08X after=%08X)", pc_before, pc_after);
+   if (pc_after == DSP_RAM_BASE + 2 && p_dsp_reg_bank_0[0] == 7)
+      PASS("INT_ENA0 + IRQ assert dispatched to vector 0 ($F1B000) at the next instruction");
    else
-      FAIL("INT_ENA0 + IRQ assert did NOT dispatch: PC stayed at %08X", pc_after);
+      FAIL("INT_ENA0 + IRQ assert did NOT dispatch: PC=%08X R0=%08X", pc_after, p_dsp_reg_bank_0[0]);
 
    /* Stop DSP */
    p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
@@ -523,18 +540,25 @@ static void test_interrupt_priority(void)
    p_DSPWriteLong(DSP_PC_ADDR, 0xF1B800, 6);
    p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
    p_DSPWriteLong(DSP_FLAGS_ADDR, INT_ENA0 | INT_ENA1, 2);
+   /* That D_FLAGS write is DSP-issued (who=2), so it has a two-slot
+    * retire window (DSP_FLAGS_RETIRE_DELAY) during which the DSP does
+    * not take interrupts; run it out first. */
+   p_DSPExec(2);
 
    /* Assert IRQ1 — DSPSetIRQLine calls DSPHandleIRQsNP which now sees
     * both INT_LAT0+INT_ENA0 and INT_LAT1+INT_ENA1 pending.
     * The higher-priority one (IRQ1) should win. */
    p_DSPSetIRQLine(1, 1);
+   /* Taken at the DSP's next instruction boundary (#744); the one
+    * step also runs the handler's first instruction (a NOP). */
+   p_DSPExec(1);
 
    pc_after = *p_dsp_pc;
 
    /* Vector 1 = $F1B010, Vector 0 = $F1B000 */
-   if (pc_after == DSP_RAM_BASE + 0x10)
+   if (pc_after == DSP_RAM_BASE + 0x12)
       PASS("Highest-priority interrupt (IRQ1 -> $F1B010) dispatched");
-   else if (pc_after == DSP_RAM_BASE)
+   else if (pc_after == DSP_RAM_BASE + 0x02)
       FAIL("Lower-priority interrupt (IRQ0 -> $F1B000) dispatched instead of IRQ1, PC=%08X", pc_after);
    else
       FAIL("Unexpected PC after dual-interrupt dispatch: %08X", pc_after);
@@ -564,7 +588,24 @@ static void test_interrupt_return_address(void)
    p_DSPExec(1);
 
    p_DSPWriteLong(DSP_FLAGS_ADDR, INT_ENA0, 2);
+   /* That D_FLAGS write is DSP-issued (who=2), so it has a two-slot
+    * retire window (DSP_FLAGS_RETIRE_DELAY) during which the DSP does
+    * not take interrupts; run it out first. */
+   p_DSPExec(2);
    p_DSPSetIRQLine(0, 1);
+
+   /* Asserting the line only latches (#744); the PC must not move until
+    * the DSP itself takes the interrupt.  Ungated, unlike Test 7, so CI
+    * on every platform guards this contract. */
+   if (*p_dsp_pc == DSP_RAM_BASE + 0x106)
+      PASS("IRQ assert latched without moving PC");
+   else
+      FAIL("IRQ assert moved PC to $%08X before the DSP ran (expected $%08X)",
+            *p_dsp_pc, DSP_RAM_BASE + 0x106);
+
+   /* Taken at the DSP's next instruction boundary; the one step also
+    * runs the handler's first instruction (a NOP). */
+   p_DSPExec(1);
 
    saved_pc = read_dsp_ram32(0x8FC);
 
@@ -574,16 +615,18 @@ static void test_interrupt_return_address(void)
       FAIL("IRQ stack pointer = $%08X (expected $%08X)",
             p_dsp_reg_bank_0[31], DSP_RAM_BASE + 0x8FC);
 
-   if (saved_pc == DSP_RAM_BASE + 0x100)
+   /* Last instruction executed before the interrupt: the second of the
+    * two retire-window NOPs ($F1B102, $F1B104). */
+   if (saved_pc == DSP_RAM_BASE + 0x104)
       PASS("IRQ saved return PC $%08X", saved_pc);
    else
       FAIL("IRQ saved return PC $%08X (expected $%08X)",
-            saved_pc, DSP_RAM_BASE + 0x100);
+            saved_pc, DSP_RAM_BASE + 0x104);
 
-   if (*p_dsp_pc == DSP_RAM_BASE)
-      PASS("IRQ vectored PC to $%08X", *p_dsp_pc);
+   if (*p_dsp_pc == DSP_RAM_BASE + 2)
+      PASS("IRQ vectored PC to $%08X and ran the handler's first instruction", DSP_RAM_BASE);
    else
-      FAIL("IRQ PC = $%08X (expected $%08X)", *p_dsp_pc, DSP_RAM_BASE);
+      FAIL("IRQ PC = $%08X (expected $%08X)", *p_dsp_pc, DSP_RAM_BASE + 2);
 
    if (*p_dsp_control & INT_LAT0)
       PASS("IRQ latch remains set for handler acknowledgement");
@@ -676,6 +719,49 @@ static void test_moveq(void)
          p_dsp_reg_bank_0[1], p_dsp_reg_bank_1[1]);
 
    p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+/* DIV is a 33-bit non-restoring divider (jag_sim DIVIDE.NET, issue #895;
+ * docs/jtrm-errata.md B26): exact for divisors above $80000000, where the
+ * old 32-bit loop took the sign from the wrong bit.  D_REMAIN reads the
+ * working value; a zero divisor yields $FFFFFFFF, remainder = dividend. */
+static void div_case(uint32_t dividend, uint32_t divisor, uint32_t ctrl,
+                     uint32_t want_q, uint32_t want_r)
+{
+   uint32_t off, q, r;
+
+   p_DSPReset();
+   for (off = 0; off < 0x2000; off += 2)
+      write_dsp_ram16(off, OP_NOP);
+   write_dsp_ram16(0x100, DSP_OP(21, 1, 2));        /* div r1,r2 */
+   p_dsp_reg_bank_0[1] = divisor;
+   p_dsp_reg_bank_0[2] = dividend;
+   p_DSPWriteLong(DSP_DIVCTRL_ADDR, ctrl, 6);
+   p_DSPWriteLong(DSP_PC_ADDR, 0xF1B100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   p_DSPExec(40);
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+   q = p_dsp_reg_bank_0[2];
+   r = p_DSPReadLong(DSP_DIVCTRL_ADDR, 6);
+   p_DSPWriteLong(DSP_DIVCTRL_ADDR, 0, 6);
+   if (q == want_q && r == want_r)
+      PASS("div %08X/%08X (offset %u) = %08X rem %08X", dividend, divisor,
+           ctrl & 1, q, r);
+   else
+      FAIL("div %08X/%08X (offset %u) = %08X rem %08X, expected %08X rem %08X",
+           dividend, divisor, ctrl & 1, q, r, want_q, want_r);
+}
+
+static void test_div_33bit(void)
+{
+   printf("\n=== Test: DIV 33-bit working value (#895) ===\n");
+   /* An even quotient ends on a negative step: remainder - divisor. */
+   div_case(300, 3, 0, 100, 0xFFFFFFFDu);
+   div_case(0xFCC00000u, 0xFCC00000u, 0, 1, 0);          /* old: $F9A9342A */
+   div_case(0xFFFFFFFFu, 0x80000001u, 0, 1, 0x7FFFFFFEu);
+   div_case(0x7FFFFFFFu, 0x80000000u, 0, 0, 0x7FFFFFFFu - 0x80000000u);
+   div_case(0x00030000u, 0x00018000u, 1, 0x00020000u, 0xFFFE8000u); /* 3.0/1.5 (16.16) */
+   div_case(1234, 0, 0, 0xFFFFFFFFu, 1234);
 }
 
 /* ================================================================
@@ -847,6 +933,469 @@ static void test_hle_boot_ssp(void)
       FAIL("SSP is suspicious: $%08X", ssp);
 }
 
+/* ================================================================
+ * Test 17: D_FLAGS store retire window -- register bank (#853)
+ *
+ * A DSP-issued store to D_FLAGS does not retire until the instruction
+ * behind it is already past Read Operands (JTRM v8 p.109: "writing a value
+ * to the flag bits and making use of those flag bits in the following
+ * instruction will not work properly due to pipe-lining effects").  So
+ * when the store flips REGPAGE, the ONE instruction behind it still reads
+ * AND writes the old bank, and the instruction after that uses the new
+ * one.  Music Demo (ScatoLOGIC) depends on it: `store D_FLAGS; movei r31`
+ * must set up the bank-0 stack pointer its I2S handler uses.
+ * ================================================================ */
+
+/* Common setup: NOP-filled RAM, idle loops nowhere near the program, PC at
+ * $F1B100, bank 0 live, bank-0 r1 = D_FLAGS, bank-0 r0 = REGPAGE. */
+static void flags_bank_setup(void)
+{
+   uint32_t off;
+
+   p_DSPReset();
+   for (off = 0; off < 0x2000; off += 2)
+      write_dsp_ram16(off, OP_NOP);
+   p_DSPWriteLong(DSP_FLAGS_ADDR, 0, 6);   /* host write: bank 0 now */
+   p_dsp_reg_bank_0[0] = REGPAGE;
+   p_dsp_reg_bank_0[1] = DSP_FLAGS_ADDR;
+}
+
+static void write_idle(uint16_t off)
+{
+   write_dsp_ram16(off, OP_JR(0, -1));     /* jr T,self */
+   write_dsp_ram16(off + 2, OP_NOP);
+}
+
+static void test_flags_store_bank_movei(void)
+{
+   printf("\n=== Test 17: D_FLAGS Store Retire Window (movei behind the store) ===\n");
+   flags_bank_setup();
+
+   /* $F1B100 store r0,(r1)       ; D_FLAGS = REGPAGE (bank 0 -> 1)
+    * $F1B102 movei #$11111111,r5  ; in flight: OLD bank (0)
+    * $F1B108 movei #$22222222,r6  ; past the window: NEW bank (1)
+    * $F1B10E jr T,self / nop */
+   write_dsp_ram16(0x100, OP_STORE(1, 0));
+   write_movei(0x102, 0x11111111, 5);
+   write_movei(0x108, 0x22222222, 6);
+   write_idle(0x10E);
+
+   p_DSPWriteLong(DSP_PC_ADDR, DSP_RAM_BASE + 0x100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   p_DSPExec(12);
+
+   if (p_dsp_reg_bank_0[5] == 0x11111111 && p_dsp_reg_bank_1[5] == 0)
+      PASS("movei behind the D_FLAGS store wrote the pre-store bank (bank-0 r5)");
+   else
+      FAIL("movei behind the store: bank0 r5=$%08X bank1 r5=$%08X (expected bank 0)",
+           p_dsp_reg_bank_0[5], p_dsp_reg_bank_1[5]);
+
+   if (p_dsp_reg_bank_1[6] == 0x22222222 && p_dsp_reg_bank_0[6] == 0)
+      PASS("next instruction, past the window, wrote the new bank (bank-1 r6)");
+   else
+      FAIL("instruction after the window: bank0 r6=$%08X bank1 r6=$%08X (expected bank 1)",
+           p_dsp_reg_bank_0[6], p_dsp_reg_bank_1[6]);
+
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+static void test_flags_store_bank_move(void)
+{
+   printf("\n=== Test 18: D_FLAGS Store Retire Window (source operand) ===\n");
+   flags_bank_setup();
+   p_dsp_reg_bank_0[2] = 0xAAAA0000;
+   p_dsp_reg_bank_1[2] = 0xBBBB0000;
+
+   /* store r0,(r1); move r2,r7 (old bank in and out); move r2,r8 (new) */
+   write_dsp_ram16(0x100, OP_STORE(1, 0));
+   write_dsp_ram16(0x102, OP_MOVE(2, 7));
+   write_dsp_ram16(0x104, OP_MOVE(2, 8));
+   write_idle(0x106);
+
+   p_DSPWriteLong(DSP_PC_ADDR, DSP_RAM_BASE + 0x100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   p_DSPExec(12);
+
+   if (p_dsp_reg_bank_0[7] == 0xAAAA0000 && p_dsp_reg_bank_1[7] == 0)
+      PASS("move behind the store read and wrote the pre-store bank");
+   else
+      FAIL("move behind the store: bank0 r7=$%08X bank1 r7=$%08X (expected bank0 = $AAAA0000)",
+           p_dsp_reg_bank_0[7], p_dsp_reg_bank_1[7]);
+
+   if (p_dsp_reg_bank_1[8] == 0xBBBB0000 && p_dsp_reg_bank_0[8] == 0)
+      PASS("move after the window read and wrote the new bank");
+   else
+      FAIL("move after the window: bank0 r8=$%08X bank1 r8=$%08X (expected bank1 = $BBBB0000)",
+           p_dsp_reg_bank_0[8], p_dsp_reg_bank_1[8]);
+
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+static void test_flags_store_then_jump(void)
+{
+   printf("\n=== Test 19: D_FLAGS Store Then jump (Wolfenstein 3D epilogue shape) ===\n");
+   flags_bank_setup();
+   p_dsp_reg_bank_0[3] = DSP_RAM_BASE + 0x200;   /* the real return address */
+   p_dsp_reg_bank_1[3] = DSP_RAM_BASE + 0x300;   /* the wrong one */
+
+   /* store r0,(r1); jump T,(r3); moveq #9,r4 (delay slot) */
+   write_dsp_ram16(0x100, OP_STORE(1, 0));
+   write_dsp_ram16(0x102, OP_JUMP(0, 3));
+   write_dsp_ram16(0x104, OP_MOVEQ(9, 4));
+   write_dsp_ram16(0x200, OP_MOVEQ(7, 5));
+   write_idle(0x202);
+   write_dsp_ram16(0x300, OP_MOVEQ(13, 5));
+   write_idle(0x302);
+
+   p_DSPWriteLong(DSP_PC_ADDR, DSP_RAM_BASE + 0x100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   p_DSPExec(12);
+
+   if (p_dsp_reg_bank_1[5] == 7)
+      PASS("jump behind the store took its target from the pre-store bank");
+   else
+      FAIL("jump target: bank0 r5=%u bank1 r5=%u (expected bank1 r5 = 7 from $F1B200)",
+           p_dsp_reg_bank_0[5], p_dsp_reg_bank_1[5]);
+
+   if (p_dsp_reg_bank_1[4] == 9 && p_dsp_reg_bank_0[4] == 0)
+      PASS("jump delay slot (second instruction behind the store) wrote the new bank");
+   else
+      FAIL("jump delay slot: bank0 r4=%u bank1 r4=%u (expected bank 1)",
+           p_dsp_reg_bank_0[4], p_dsp_reg_bank_1[4]);
+
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+static void test_jump_with_flags_store_in_slot(void)
+{
+   printf("\n=== Test 20: jump With D_FLAGS Store In Its Delay Slot (Doom epilogue shape) ===\n");
+   flags_bank_setup();
+   p_dsp_reg_bank_0[15] = DSP_RAM_BASE + 0x200;
+
+   /* jump T,(r15); store r0,(r1) (delay slot); target: movei #$33333333,r6 */
+   write_dsp_ram16(0x100, OP_JUMP(0, 15));
+   write_dsp_ram16(0x102, OP_STORE(1, 0));
+   write_movei(0x200, 0x33333333, 6);
+   write_idle(0x206);
+
+   p_DSPWriteLong(DSP_PC_ADDR, DSP_RAM_BASE + 0x100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   p_DSPExec(12);
+
+   if (p_dsp_reg_bank_1[6] == 0x33333333 && p_dsp_reg_bank_0[6] == 0)
+      PASS("branch target after a delay-slot D_FLAGS store wrote the new bank");
+   else
+      FAIL("branch target: bank0 r6=$%08X bank1 r6=$%08X (expected bank 1)",
+           p_dsp_reg_bank_0[6], p_dsp_reg_bank_1[6]);
+
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+static void test_flags_window_savestate(void)
+{
+   static uint8_t state[65536];
+
+   printf("\n=== Test 21: D_FLAGS Retire Window Survives A Savestate ===\n");
+   if (!p_DSPStateSave || !p_DSPStateLoad) {
+      printf("  SKIP: DSPStateSave/DSPStateLoad not exported\n");
+      return;
+   }
+   flags_bank_setup();
+   write_dsp_ram16(0x100, OP_STORE(1, 0));
+   write_movei(0x102, 0x44444444, 5);
+   write_idle(0x108);
+
+   p_DSPWriteLong(DSP_PC_ADDR, DSP_RAM_BASE + 0x100, 6);
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   /* One cycle = the store alone: the slice ends inside the window. */
+   p_DSPExec(1);
+   p_DSPStateSave(state);
+
+   /* Scribble the live state, then restore the mid-window snapshot. */
+   p_DSPWriteLong(DSP_FLAGS_ADDR, 0, 6);
+   p_DSPStateLoad(state);
+   p_DSPExec(8);
+
+   if (p_dsp_reg_bank_0[5] == 0x44444444 && p_dsp_reg_bank_1[5] == 0)
+      PASS("instruction behind the store still used the pre-store bank after a load");
+   else
+      FAIL("after load: bank0 r5=$%08X bank1 r5=$%08X (expected bank 0)",
+           p_dsp_reg_bank_0[5], p_dsp_reg_bank_1[5]);
+
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+}
+
+/* ================================================================
+ * DSP pipeline / gateway timing model (issue #313, timing-campaign S1;
+ * option virtualjaguar_gpu_pipeline_timing, which now covers the DSP).
+ *
+ * Every check is BEHAVIOURAL: a short program is followed by a NOP sled
+ * and run for a fixed budget B.  The sled costs 1 cycle per NOP in
+ * every configuration, so the cycles the program prefix consumed are
+ *
+ *     P = k + B - N
+ *
+ * where k is the number of instructions the prefix retires and N is the
+ * dsp_exec_opcode_count delta.  On a core without the DSP model the
+ * option leaves the DSP untouched and P is the legacy
+ * dsp_opcode_cycles[] cost, so each "model on" assertion fails there.
+ * Expected values are derived in the comments from the rules in
+ * docs/gpu-timing-spec.md (R-numbers) and the constants in dsp.c.
+ * ================================================================ */
+
+/* Leading fields of struct VJSettings (src/core/settings.h).  Only the
+ * first five are touched; their order is pinned by the comment there. */
+struct vjs_head { bool ntsc, bios, fastblit, blittiming, pipetiming; };
+
+static struct vjs_head *p_vjs;
+static uint32_t *p_dsp_exec_opcode_count;
+static uint32_t *p_riscClockScalePct;
+static uint8_t  *p_busArbiter;          /* struct BusArbiter, byte view */
+static void (*p_DSPPipeTimingReset)(void);
+static void (*p_DSPClockScaleReset)(void);
+
+#define BA_ROW_MISS 0   /* offsetof(struct BusArbiter, dram_row_miss) */
+#define BA_ENABLED  4   /* offsetof(struct BusArbiter, enabled) */
+#define BA_SCALE    5   /* offsetof(struct BusArbiter, contention_scale) */
+
+#define OP_ADDQ(n, rd)    DSP_OP(2, (n), (rd))
+#define OP_CMP(rs, rd)    DSP_OP(30, (rs), (rd))
+#define OP_DIV(rs, rd)    DSP_OP(21, (rs), (rd))
+#define OP_LOADW(rs, rd)  DSP_OP(40, (rs), (rd))
+#define OP_LOAD14N(n, rd) DSP_OP(43, (n), (rd))
+#define OP_STORE14N(n, rs) DSP_OP(49, (n), (rs))
+
+/* Load prog[] at $F1B000 behind a fresh reset, NOP-sled the rest of
+ * RAM, apply regs, run budget B with the model on/off, return P. */
+static int pipe_run(const uint16_t *prog, int nwords, int k,
+                    const int *regs, int nregs,
+                    int model, int budget)
+{
+   uint32_t off, before;
+   int i;
+
+   p_DSPReset();
+   for (off = 0; off < 0x2000; off += 2)
+      write_dsp_ram16(off, OP_NOP);
+   for (i = 0; i < nwords; i++)
+      write_dsp_ram16((uint16_t)(i * 2), prog[i]);
+   for (i = 0; i + 1 < nregs; i += 2)
+      p_dsp_reg_bank_0[regs[i]] = (uint32_t)regs[i + 1];
+   p_vjs->pipetiming = model ? true : false;
+   if (p_DSPPipeTimingReset) p_DSPPipeTimingReset();
+   if (p_DSPClockScaleReset) p_DSPClockScaleReset();
+   p_DSPWriteLong(DSP_CTRL_ADDR, DSPGO, 6);
+   before = *p_dsp_exec_opcode_count;
+   p_DSPExec(budget);
+   p_DSPWriteLong(DSP_CTRL_ADDR, 0, 6);
+   p_vjs->pipetiming = false;
+   return k + budget - (int)(*p_dsp_exec_opcode_count - before);
+}
+
+static void pipe_expect(const char *what, int got, int want)
+{
+   if (got == want)
+      PASS("%s: prefix cost %d", what, got);
+   else
+      FAIL("%s: prefix cost %d, expected %d", what, got, want);
+}
+
+static void test_dsp_pipe_model(void)
+{
+   const int B = 200;
+   int rowmiss, ext_long, ext_word, P;
+   uint16_t prog[8];
+
+   printf("\n=== Test: DSP pipeline timing model (#313) ===\n");
+   if (!p_vjs || !p_dsp_exec_opcode_count || !p_busArbiter) {
+      FAIL("missing test-ABI symbols (vjs/dsp_exec_opcode_count/busArbiter)");
+      return;
+   }
+   p_busArbiter[BA_ENABLED] = 0;
+   p_busArbiter[BA_SCALE]   = 1;
+   if (p_riscClockScalePct)
+      *p_riscClockScalePct = 100;
+   rowmiss = p_busArbiter[BA_ROW_MISS];
+   /* bus_arbiter_dsp_access(): DRAM long = (2 + rowmiss) first word +
+    * 1 split pause + 2 page-hit second word; word = 2 + rowmiss. */
+   ext_long = (2 + rowmiss) + 1 + 2;
+   ext_word = (2 + rowmiss);
+
+   /* R2 ALU result-use interlock: add r1,r2 ; addq #1,r2 -> +1. */
+   prog[0] = OP_ADD(1, 2); prog[1] = OP_ADDQ(1, 2);
+   P = pipe_run(prog, 2, 2, NULL, 0, 1, B);
+   pipe_expect("R2 RAW interlock (model on)", P, 3);
+   P = pipe_run(prog, 2, 2, NULL, 0, 0, B);
+   pipe_expect("R2 RAW interlock (model off = legacy)", P, 2);
+   /* Control: one-read consumer of a different register -> no wait. */
+   prog[1] = OP_ADDQ(1, 3);
+   P = pipe_run(prog, 2, 2, NULL, 0, 1, B);
+   pipe_expect("R2 control, independent one-read op", P, 2);
+
+   /* §14 write-back port conflict: two reads, neither the target -> +1. */
+   prog[0] = OP_ADD(1, 2); prog[1] = OP_ADD(4, 3);
+   P = pipe_run(prog, 2, 2, NULL, 0, 1, B);
+   pipe_expect("write-back port conflict (model on)", P, 3);
+
+   /* R3 flags interlock: cmp ; jr NE (not taken: r1==r2 -> Z) -> +1. */
+   {
+      int regs[] = { 1, 5, 2, 5 };
+      prog[0] = OP_CMP(1, 2); prog[1] = OP_JR(1, 4);
+      P = pipe_run(prog, 2, 2, regs, 4, 1, B);
+      pipe_expect("R3 flags interlock, cmp;jr cc (model on)", P, 3);
+      prog[0] = OP_CMP(1, 2); prog[1] = OP_NOP; prog[2] = OP_JR(1, 4);
+      P = pipe_run(prog, 3, 3, regs, 4, 1, B);
+      pipe_expect("R3 control, cmp;nop;jr cc", P, 3);
+   }
+
+   /* R5 local load: 3-tick latency, use right behind it waits 2. */
+   {
+      int regs[] = { 1, 0xF1B800 };
+      prog[0] = OP_LOAD(1, 2); prog[1] = OP_ADD(2, 3);
+      P = pipe_run(prog, 2, 2, regs, 2, 1, B);
+      pipe_expect("R5 local load-use (model on)", P, 4);
+      P = pipe_run(prog, 2, 2, regs, 2, 0, B);
+      pipe_expect("R5 local load-use (model off = legacy load 2)", P, 3);
+   }
+
+   /* R9 external load through JERRY's 16-bit bus: ready at
+    * issue 2 + grant 2 + D + return 3 after the load's start; the
+    * consumer one tick later waits D + 6.  Long vs word differ by the
+    * split transfer (pause 1 + page-hit word 2). */
+   {
+      int regs[] = { 1, 0x00100000 };
+      prog[0] = OP_LOAD(1, 2); prog[1] = OP_ADD(2, 3);
+      P = pipe_run(prog, 2, 2, regs, 2, 1, B);
+      pipe_expect("R9 external LONG load-use (model on)", P, 2 + ext_long + 6);
+      prog[0] = OP_LOADW(1, 2);
+      P = pipe_run(prog, 2, 2, regs, 2, 1, B);
+      pipe_expect("R9 external WORD load-use (model on)", P, 2 + ext_word + 6);
+      prog[0] = OP_LOAD(1, 2);
+      P = pipe_run(prog, 2, 2, regs, 2, 0, B);
+      pipe_expect("R9 external load (model off = legacy, no bus cost)", P, 3);
+
+      /* Same pair at risc_clock_scale 2x: the wall-time wait doubles in
+       * DSP cycles; a core-time wait (R5, below) does not. */
+      if (p_riscClockScalePct)
+      {
+         *p_riscClockScalePct = 200;
+         P = pipe_run(prog, 2, 2, regs, 2, 1, B);
+         *p_riscClockScalePct = 100;
+         pipe_expect("R9 external load-use at 2x (wall time scales)", P, 2 + 2 * (ext_long + 6));
+      }
+      else
+         FAIL("riscClockScalePct not exported: 2x wall-time check not run");
+
+      /* dram_timing with the model off: immediate self-cost, the GPU's
+       * GPU_EXT_ACCESS equivalent. */
+      p_busArbiter[BA_ENABLED] = 1;
+      P = pipe_run(prog, 2, 2, regs, 2, 0, B);
+      p_busArbiter[BA_ENABLED] = 0;
+      pipe_expect("dram_timing self-cost, model off", P, 3 + ext_long);
+   }
+   {
+      int regs[] = { 1, 0xF1B800 };
+      prog[0] = OP_LOAD(1, 2); prog[1] = OP_ADD(2, 3);
+      if (p_riscClockScalePct)
+      {
+         *p_riscClockScalePct = 200;
+         P = pipe_run(prog, 2, 2, regs, 2, 1, B);
+         *p_riscClockScalePct = 100;
+         pipe_expect("R5 local load-use at 2x (core time does not scale)", P, 4);
+      }
+      else
+         FAIL("riscClockScalePct not exported: 2x core-time check not run");
+   }
+
+   /* A store waits out a pending external load (EXECON / R9).  The
+    * store also takes the write-back port conflict (+1 core) first,
+    * which is absorbed into the same wait. */
+   {
+      int regs[] = { 1, 0x00100000, 4, 0x00100100, 5, 7 };
+      prog[0] = OP_LOAD(1, 2); prog[1] = OP_STORE(4, 5);
+      P = pipe_run(prog, 2, 2, regs, 6, 1, B);
+      pipe_expect("store drains pending external load", P, 1 + (ext_long + 7));
+   }
+
+   /* R15 DIV: 16 background ticks; using the quotient next waits 16. */
+   {
+      int regs[] = { 1, 3, 2, 300 };
+      prog[0] = OP_DIV(1, 2); prog[1] = OP_ADD(2, 3);
+      P = pipe_run(prog, 2, 2, regs, 4, 1, B);
+      pipe_expect("R15 divide-use (model on)", P, 18);
+      P = pipe_run(prog, 2, 2, regs, 4, 0, B);
+      pipe_expect("R15 divide-use (model off = legacy div 9)", P, 10);
+   }
+
+   /* TOM/JERRY bug 2: indexed-store DATA is not score-boarded, so a
+    * store of the in-flight quotient does not wait (it stores the old
+    * value -- dsp_div_store_fixups).  Indexed store issue extra +1 only.
+    * A plain store of the same register IS score-boarded and waits. */
+   {
+      int regs[] = { 1, 3, 2, 300, 14, 0xF1B800, 5, 0xF1B810 };
+      prog[0] = OP_DIV(1, 2); prog[1] = OP_STORE14N(1, 2);
+      write_dsp_ram32(0x804, 0);
+      P = pipe_run(prog, 2, 2, regs, 8, 1, B);
+      pipe_expect("bug 2: div ; store r2,(r14+1) does not stall", P, 3);
+      if (read_dsp_ram32(0x804) == 300)
+         PASS("bug 2: indexed store wrote the pre-divide value (300)");
+      else
+         FAIL("bug 2: indexed store wrote %08X, expected 300 (old r2)",
+              read_dsp_ram32(0x804));
+      prog[1] = OP_STORE(5, 2);
+      P = pipe_run(prog, 2, 2, regs, 8, 1, B);
+      pipe_expect("plain store of the quotient waits for the divide", P, 18);
+   }
+
+   /* ...but field 1 of an indexed store IS score-board compared as a
+    * register number, the immediate offset included (SBOARD.NET:130,
+    * Srca_reg_ena := OR2 (srcrrd, precomp); issue #895).  `store
+    * r2,(r14+2)` names r2 there, so it waits out the divide and stores
+    * the quotient 300/3 = 100 -- with the model on or off. */
+   {
+      int regs[] = { 1, 3, 2, 300, 14, 0xF1B800 };
+      int model;
+      prog[0] = OP_DIV(1, 2); prog[1] = OP_STORE14N(2, 2);
+      for (model = 1; model >= 0; model--)
+      {
+         write_dsp_ram32(0x808, 0);
+         P = pipe_run(prog, 2, 2, regs, 6, model, B);
+         if (model)
+            pipe_expect("bug 2: div ; store r2,(r14+2) waits (offset field = r2)", P, 19);
+         if (read_dsp_ram32(0x808) == 100)
+            PASS("bug 2: store r2,(r14+2) wrote the quotient (100), model %s",
+                 model ? "on" : "off");
+         else
+            FAIL("bug 2: store r2,(r14+2) wrote %08X, expected 100 (quotient), model %s",
+                 read_dsp_ram32(0x808), model ? "on" : "off");
+      }
+   }
+
+   /* R16 MOVEI 3 ticks; R6 indexed load +2. */
+   prog[0] = DSP_OP(38, 0, 5); prog[1] = 0x5678; prog[2] = 0x1234;
+   P = pipe_run(prog, 3, 1, NULL, 0, 1, B);
+   pipe_expect("R16 movei (model on)", P, 3);
+   {
+      int regs[] = { 14, 0xF1B800 };
+      prog[0] = OP_LOAD14N(1, 5);
+      P = pipe_run(prog, 1, 1, regs, 2, 1, B);
+      pipe_expect("R6 indexed load issue (model on)", P, 3);
+   }
+
+   /* R12/R13 taken jumps: delay slot (1) + refill (JUMP 2, JR 3). */
+   prog[0] = OP_JR(0, 1);
+   P = pipe_run(prog, 1, 2, NULL, 0, 1, B);
+   pipe_expect("R13 taken jr + delay slot (model on)", P, 5);
+   P = pipe_run(prog, 1, 2, NULL, 0, 0, B);
+   pipe_expect("taken jr (model off = legacy, delay slot free)", P, 1);
+   {
+      int regs[] = { 1, 0xF1B008 };
+      prog[0] = OP_JUMP(0, 1);
+      P = pipe_run(prog, 1, 2, regs, 2, 1, B);
+      pipe_expect("R12 taken jump + delay slot (model on)", P, 4);
+   }
+}
+
 
 /* ================================================================
  * Main
@@ -894,11 +1443,19 @@ int main(int argc, char *argv[])
    LOAD(DSPGetRAM);
    LOAD(DSPWriteLong);
    LOAD(DSPReadLong);
+   LOAD_OPT(DSPStateSave);
+   LOAD_OPT(DSPStateLoad);
 
    LOAD_OPT(dsp_control);
    LOAD_OPT(dsp_pc);
    LOAD_OPT(dsp_reg_bank_0);
    LOAD_OPT(dsp_reg_bank_1);
+   LOAD_OPT(dsp_exec_opcode_count);
+   LOAD_OPT(DSPPipeTimingReset);
+   LOAD_OPT(DSPClockScaleReset);
+   p_vjs = (struct vjs_head *)dlsym(handle, "vjs");
+   p_riscClockScalePct = (uint32_t *)dlsym(handle, "riscClockScalePct");
+   p_busArbiter = (uint8_t *)dlsym(handle, "busArbiter");
 
    if (!p_dsp_control || !p_dsp_pc || !p_dsp_reg_bank_0) {
       fprintf(stderr, "Missing DSP internal symbols\n");
@@ -954,11 +1511,18 @@ int main(int argc, char *argv[])
    test_interrupt_return_address();
    test_dsp_execution();
    test_moveq();
+   test_div_33bit();
    test_store_load();
    test_dsp_self_stop();
    test_version_readonly();
    test_int_lat5();
    test_hle_boot_ssp();
+   test_flags_store_bank_movei();
+   test_flags_store_bank_move();
+   test_flags_store_then_jump();
+   test_jump_with_flags_store_in_slot();
+   test_flags_window_savestate();
+   test_dsp_pipe_model();
 
    printf("\n=== Results: %d passed, %d failed ===\n", passes, fails);
 

@@ -16,9 +16,14 @@ _Jaguar*
 _jaguar*
 _Halfline*
 _jaguarMainRAM
+_m68kClockScalePct
+_riscClockScalePct
 _jaguarMainROM
 _jagMemSpace
+_FindRomIdentifier
+_FindVerifiedRomVariant
 _busArbiter
+_riscClockScalePct
 _gpuPCSample
 _m68kPCSample
 _m68kPCSampleIdx
@@ -56,6 +61,7 @@ _perf_counters_find
 _CDROM*
 _CDIntf*
 _CDTrace*
+_CrashDetect*
 _BUTCH*
 _GetRamPtr
 _bootConfig
@@ -63,6 +69,10 @@ _cd_boot_strategy_*
 _jaguar_cd_*
 _ResolveBootConfig
 _BlitterCompare*
+_BlitterIsHung
+_BlitterNeverEndsApprox
+_BlitterReadLong
+_BlitterWriteLong
 _DAC*
 _Joystick*
 _joypad0Buttons
@@ -70,6 +80,7 @@ _joypad1Buttons
 _InputDev*
 _Quad*
 _MTState*
+_mtMem
 _NVMBios*
 _NVM_*
 _JGD*
@@ -114,3 +125,15 @@ _vjtrace_*
 # exercised call site, so nothing else would catch a regression.
 _VJPerf*
 _vjPerfActive
+# App debug interface (src/debug/vjdebug.c): test/test_debug_iface.c calls the accessor
+# directly as well as through the private frontend channel.
+_VJDebug*
+_vjDebugFrame
+
+_InitializeEventList
+_SubtractEventTimes
+_GetTimeToNextEvent
+_HandleNextEvent
+_SetCallbackTime
+_EventStateSave
+_EventStateLoad

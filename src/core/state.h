@@ -78,9 +78,40 @@ extern "C" {
  *     changes UARTFrameUsec(), which schedules the UART TX/RX
  *     event-queue deadlines.  A pre-#552 v13 state (Team Tap only) reads
  *     nothing here and the loader falls back to stock (1), which is
- *     exactly what a pre-#552 core was — see UARTWireSpeedupStateLoad(). */
+ *     exactly what a pre-#552 core was — see UARTWireSpeedupStateLoad().
+ * v14: mounted-disc identity + image index (#651).  Shipped in v3.6.0.
+ * v15: CDROM chunk gained the last $03nn/$14nn TOC word handed out
+ *     (dsaLastMultiWord).  Shipped in v3.7.0.
+ *     EXTENDED IN PLACE (still v15): #787 appended the HLE CD streaming
+ *     chunk strictly last, behind a magic word, so a v15 blob written
+ *     before it (zero-filled tail) loads with the transfer dropped.
+ * v16: two real-BIOS CD chunks (#804), appended strictly last, each behind
+ *     a magic word: "CDB1" (boot stub injected yet) and "CDX1" (FIFO
+ *     refill accumulator + CD IRQ edge detector).  First bump of
+ *     the v3.7.1 cycle, so any other in-flight state change this cycle
+ *     extends v16 in place rather than bumping again.
+ *     EXTENDED IN PLACE (still v16): #800 appended "BLH1" strictly after
+ *     CDX1: the sticky "blitter hung" flag + the stuck inner count (a
+ *     blit hardware never finishes leaves the blitter busy until reset).
+ *     A v16 blob written before it ends in the zero-filled tail there, so
+ *     the magic misses and it loads as not hung; v15 and older too.
+ * v17: GameDrive SD-card handles (#783), appended strictly after BLH1
+ *     behind "JGF1": per open file its card-relative path, access and
+ *     position, per open directory its path and entry index.  Restore
+ *     reopens with the original access only (never a create/truncate/
+ *     append), so loading a state cannot clobber a file.  First bump of
+ *     the v3.8.0 cycle: any other in-flight state change this cycle
+ *     extends v17 in place rather than bumping again.
+ *     EXTENDED IN PLACE (still v17, no layout change): #853 packs an
+ *     un-retired D_FLAGS store's remaining delay into bits 1-2 of the DSP
+ *     chunk's existing active_bank byte (bit 0 stays the live bank).
+ *     Older states hold 0/1 there and load as "no window".
+ *     EXTENDED IN PLACE again (still v17, no layout change): #865 does the
+ *     same for an un-retired G_FLAGS store in the GPU chunk's active_bank
+ *     byte -- bits 1-2 the remaining delay, bit 3 the interrupt re-check
+ *     it owes.  Older states hold 0/1 there and load as "no window". */
 #define STATE_MAGIC     0x564A5353  /* "VJSS" */
-#define STATE_VERSION   14
+#define STATE_VERSION   17
 /* Oldest layout retro_unserialize still accepts.  States between
  * STATE_MIN_VERSION and STATE_VERSION load by reading each chunk in the
  * layout the header version names (see DACStateLoad, CDROMStateLoad);
@@ -184,6 +215,31 @@ extern "C" {
  * shared bump for this release, per the one-bump-per-release policy. */
 #define STATE_VERSION_DISK_CONTROL 14
 
+/* v15: the CDROM chunk carries dsaLastMultiWord, the word an early DS_DATA
+ * read returns between two $03nn/$14nn TOC words.  A state taken there and
+ * loaded into a fresh core would otherwise read 0, and run-ahead/netplay
+ * would diverge (the #400 class).  Older states load it as 0. */
+#define STATE_VERSION_CDROM_DSA_LASTWORD 15
+/* First version that may carry the trailing HLE CD streaming chunk
+ * (#787).  "May": the chunk is tagged, see JaguarCDHLEStateLoad. */
+#define STATE_VERSION_HLE_CD_STREAM 15
+/* v16: trailing real-BIOS CD boot chunk (#804): jagcd_bios.c's
+ * cdBootStubInjected flag, which gates the 68K boot-stub injection hook.
+ * Outside the blob, a rollback to a pre-injection state kept the flag set
+ * by the replay that had already injected, so the replay never injected
+ * the stub and the game never started (run-ahead diverged mid-load); and
+ * a post-injection state loaded into a fresh core re-armed the $005E40
+ * GPU-magic stomp over the game's own RAM.  Older states do not carry it:
+ * the live session's value is left alone (v3.7.0 behaviour). */
+#define STATE_VERSION_BIOS_CD_BOOT 16
+/* v17: trailing "JGF1" GameDrive SD-handle chunk (#783, JGDFSStateSave in
+ * src/core/jaggd_fs.c).  Older states: every handle closes. */
+#define STATE_VERSION_JGD_SD 17
+/* v16, extended in place (#800): trailing "BLH1" hung-blitter chunk
+ * (BlitterHungStateSave, src/tom/blitter_mmio.c), read only for
+ * version >= STATE_VERSION_BIOS_CD_BOOT, strictly after CDX1.  Missing or
+ * wrong magic, or an older version: not hung. */
+
 /* Header flags */
 #define STATE_FLAG_MEMTRACK  0x01
 #define STATE_FLAG_CDROM     0x02
@@ -238,6 +294,14 @@ size_t TOMStateLoad(const uint8_t *buf);
 
 size_t CDROMStateSave(uint8_t *buf);
 size_t CDROMStateLoad(const uint8_t *buf, uint32_t stateVersion);
+/* Trailing drive-timing chunk (#804, STATE_VERSION_BIOS_CD_BOOT): the FIFO
+ * refill error-diffusion accumulator and the CD IRQ edge detector.  Tagged
+ * with a magic word; Reset is what a state without the chunk gets. */
+size_t CDROMStateExtSize(void);
+size_t CDROMStateExtSave(uint8_t *buf);
+size_t CDROMStateExtLoad(const uint8_t *buf);
+void   CDROMStateExtReset(void);
+
 
 size_t JoystickStateSave(uint8_t *buf);
 size_t JoystickStateLoad(const uint8_t *buf);

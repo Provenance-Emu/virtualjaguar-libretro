@@ -16,7 +16,7 @@ PRs targeting `master` directly trigger a friendly comment from `.github/workflo
 
 ## TL;DR
 
-1. Cut `release/X.Y.Z` from `develop`.  Bump `CORE_BASE_VERSION` in `Makefile` (or use the `Bump Version & Release` workflow).  Update `docs/RELEASE_NOTES_vX.Y.Z.md`.  Open a PR from `release/X.Y.Z` → `master`.
+1. Cut `release/X.Y.Z` from `develop`.  Bump the version in all three places -- `CORE_BASE_VERSION` in `Makefile`, `display_version` in `dist/info/virtualjaguar_libretro.info`, and `CORE_BASE_VERSION` in `src/core/version_fallback.h` (or use the `Bump Version & Release` workflow); `scripts/check-info-version.sh` fails CI if they drift.  Update `docs/RELEASE_NOTES_vX.Y.Z.md`.  Open a PR from `release/X.Y.Z` → `master`.
 2. Merge into `master`.
 3. `git tag vX.Y.Z && git push libretro vX.Y.Z` (or via GitHub UI).
 4. Watch [Actions](https://github.com/libretro/virtualjaguar-libretro/actions) — `release.yml` builds 16 platforms (14 in the build matrix, plus Vita and Switch in their own jobs), generates `SHA256SUMS.txt`, and publishes the release with `docs/RELEASE_NOTES_vX.Y.Z.md` as the body.
@@ -32,15 +32,66 @@ PRs targeting `master` directly trigger a friendly comment from `.github/workflo
   `test_audio_clipping` / `test_audio_presence` only if the ROMs are present and
   prints `SKIP` otherwise — and still exits 0, so on a machine without them a
   silencing regression passes unnoticed. Iron Soldier 1 presence should sit near
-  RMS 1175 (envelope 200–25000); Skyhammer and Iron Soldier 2 should still be
-  EXPECTED-FAIL on clipping, i.e. loud-broken rather than newly silent.
+  RMS 1175 (envelope 200–25000); Skyhammer and Iron Soldier 2 must pass
+  clipping cleanly (the old expected-failure guidance predates the MMULT fix);
+  retain the separate presence check so silence cannot pass as clean audio.
 - The acid gate is `python3 test/acid/scripts/check-baseline.py <results.log>
   test/acid/BASELINE.txt` reporting `Regressions: 0`. `make -C test/acid test`
   exits non-zero by design (it returns the FAIL count), so its exit status is
   not the gate.
+- **Boot matrices: regenerate, diff, commit (#749).** The committed `docs/cart-boot-matrix.md` and
+  `docs/cd-boot-matrix.md` are the release compatibility statement, and the never-backward rule
+  (no row may move backward through the stage taxonomy or gain a crash-watchdog signature) is
+  enforced here, by hand, on the **corpus machine**. It cannot run in GitHub CI: the private ROM
+  and disc corpus is not available there. (The cart matrix went 492 commits stale across five
+  releases before this step existed.) From a checkout of the release branch with
+  `test/roms/private` populated:
+
+  ```
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools make -j"$(getconf _NPROCESSORS_ONLN)" TEST_EXPORTS=1
+  DEVELOPER_DIR=/Library/Developer/CommandLineTools cc -O2 -Wall -std=c99 -I. -I./src \
+      -I./libretro-common/include -o test/tools/cart_boot_probe \
+      test/tools/cart_boot_probe.c test/harness/harness.c -ldl -lm
+  bash test/tools/cart_boot_matrix.sh     # -> docs/cart-boot-matrix.md (CART_MATRIX_OUT)
+  bash test/tools/cd_boot_matrix.sh       # -> docs/cd-boot-matrix.md   (CD_MATRIX_OUT)
+  ```
+
+  Both sweeps are long (the CD one is chunkable with `CD_MATRIX_MAX_RUNS`; the cart one with
+  `CART_MATRIX_MAX_RUNS`) and resume: only rows stamped by the *same* build are skipped, so a
+  stale row can never pass as fresh. Do not set `CART_MATRIX_PROBE_ARGS` for the committed
+  matrix: the script refuses it without an explicit `CART_MATRIX_OUT`, and the committed
+  baseline is the default (Fast-blitter) sweep. A shipped-default sweep
+  (`CART_MATRIX_PROBE_ARGS="--option virtualjaguar_usefastblitter=disabled"` plus its own
+  `CART_MATRIX_OUT=/some/other.md`) catches accurate-only hangs (#800), but there is no
+  committed baseline for it yet, so read that output by hand until one exists.
+
+  Then diff each regenerated file against the previous tag's copy:
+
+  ```
+  prev=vX.Y.Z-1   # the previous release tag
+  d="$(mktemp -d)"
+  git show "$prev:docs/cart-boot-matrix.md" > "$d/cart.md"
+  git show "$prev:docs/cd-boot-matrix.md"   > "$d/cd.md"
+  python3 -I test/tools/matrix_diff.py "$d/cart.md" docs/cart-boot-matrix.md
+  python3 -I test/tools/matrix_diff.py "$d/cd.md"   docs/cd-boot-matrix.md
+  ```
+
+  Exit 0 = nothing moved backward, 1 = at least one row did, 2 = a file did not parse (or the
+  two files are different kinds). Add `--json` for a machine-readable report.
+  - **A backward row blocks the tag** until it has a ticket and an explicit deferral (a comment
+    on the release PR naming the row, the ticket and who agreed to ship with it). A new
+    crash-watchdog signature on an unchanged stage counts as backward. Do not "fix" the diff by
+    editing the table or the tool's rankings; fix the emulator or defer the row.
+  - Read the **still-asymmetric** list too (cart: HLE stage != BIOS stage; CD: the hle and bios
+    rows differ). It never blocks, but a row that is *new* there deserves a ticket.
+  - The **improved** list is release-notes material for "Game compatibility" in
+    `docs/RELEASE_NOTES_vX.Y.Z.md`. Also account for any **added / removed** rows.
+  - Commit the regenerated docs on the release branch (`docs: regenerate cart + CD matrices for
+    vX.Y.Z`) so they ship with the tag.
 - CI on the release PR is green except `claude-review` (non-blocking; AI review service refuses diffs > 20k lines).
 - `docs/WHATSNEW` v`X.Y.Z` section is up-to-date.
 - `docs/RELEASE_NOTES_vX.Y.Z.md` exists. (See below for how to generate one.)
+- `src/core/version_fallback.h` `CORE_BASE_VERSION` matches the new tag (`scripts/check-info-version.sh` checks all three copies).
 - `dist/info/virtualjaguar_libretro.info` is up-to-date — `display_version` matches the new tag, any new feature flags are reflected (`savestate`, `cheats`, `disk_control`, `hw_render`, etc.).
 
 ### 2. Tag
@@ -73,7 +124,10 @@ After all platform builds finish, the `release` job:
 
 ### 3b. Nightly builds (develop pushes)
 
-`release.yml` also fires on every push to `develop`. The build matrix is
+`release.yml` also fires on every push to `develop`, after a 10-minute debounce: the `guard`
+job sleeps first and a newer push cancels the sleeping run (concurrency), so a burst of merges
+produces one nightly, built from the last of them. Tags, `release/**` and manual dispatches skip
+the wait. The build matrix is
 identical — the same 16 jobs (14 matrix entries + Vita + Switch) plus the jagcd-tools zips, the same split-debug packaging — but the
 publishing step is the `nightly` job instead of `release`:
 
@@ -108,17 +162,92 @@ outside the `v*` tag filter so a CI-pushed tag can never re-enter the release
 path.
 
 **What a nightly is gated on:** the 16 builds compiling. It is *not* gated on
-`c-cpp.yml`, the acid suite, or the screenshot regression run — those report
-separately on the same commit. A nightly can build cleanly and still be broken,
+`c-cpp.yml`, the acid suite, or the screenshot regression run — those do not run
+on develop pushes at all (the PR that introduced the commit already ran them). A nightly can build cleanly and still be broken,
 and the release body says so. Upgrading that claim means switching the job to a
 `workflow_run` trigger (see `artifacts.yml` for the idiom in this repo).
 
-Concurrency differs from `c-cpp.yml`/`acid-test.yml` on purpose: develop pushes
-here **do** cancel superseded runs, because only the newest commit's binaries
-matter for a rolling prerelease. Tag pushes always run to completion. If build
+Concurrency: develop pushes here cancel superseded runs, because only the newest
+commit's binaries matter for a rolling prerelease; the debounce makes that cancel
+land before any build minutes are spent. Tag pushes always run to completion. If build
 queue contention ever becomes a problem, the lever is a `paths-ignore` for
 docs-only pushes — not a smaller matrix. (Test it carefully: path filters
 interact badly with tag pushes, and this workflow serves both.)
+
+### 3c. Standalone app packages (#839)
+
+`release.yml`'s `app-packages` job calls the reusable `.github/workflows/app-package.yml`, which
+builds the desktop app in `app/` for macOS, Windows and Linux and uploads each platform's final
+files as an `app-package-<platform>` artifact. The `release` and `nightly` jobs flatten every
+artifact into `release/`, so the packages are checksummed into `SHA256SUMS.txt` and attached to
+the same GitHub release as the cores with no extra publishing logic. Nightly assets are replaced
+in place with `--clobber`, as before.
+
+| Asset | Contents |
+|---|---|
+| `VirtualJaguar-X.Y.Z-macos-universal.zip` | `Virtual Jaguar.app` (arm64 + x86_64), signed, notarized and stapled; the only macOS package (no DMG) and the Homebrew cask's download |
+| `VirtualJaguar-X.Y.Z-windows-x64.zip` | portable folder (`portable.txt` inside) |
+| `VirtualJaguar-X.Y.Z-windows-x64-setup.exe` | Inno Setup installer |
+| `VirtualJaguar-X.Y.Z-linux-x86_64.AppImage`, `...-linux-aarch64.AppImage` | AppImages |
+| `virtualjaguar_X.Y.Z_amd64.deb`, `virtualjaguar_X.Y.Z_arm64.deb` | Debian packages |
+| `VirtualJaguar-X.Y.Z-linux-x86_64.flatpak`, `...-linux-aarch64.flatpak` | Flatpak bundles (runtime from Flathub at install time) |
+
+`X.Y.Z` is the tag without its `v` (`v3.8.1-rc1` gives `3.8.1-rc1`). Nightlies use `nightly`
+(`VirtualJaguar-nightly-windows-x64.zip`) and the `release/**` lane uses `prerelease`.
+
+- **Version guard.** The app has no version of its own: `app/CMakeLists.txt` reads the core's
+  `CORE_BASE_VERSION` from the top-level `Makefile`, so bumping the core (the usual three places)
+  bumps the app, and every release tag ships app packages with the same number. The job still
+  checks that the tag's version (minus any `-suffix`) matches and skips with a warning if it does
+  not (a forgotten bump). A commit with no `app/` is skipped too.
+- **Gating.** A tagged release needs the app job to succeed (or be skipped); re-run the failed jobs
+  and the release follows. The nightly waits for it but does not require it, like the jagcd tools,
+  so an Apple notarization outage cannot withhold the core nightly.
+- **Windows installer release qualification (#1206).** Before a stable tag publishes, three
+  Windows runner legs download the exact `release-staged` artifact, verify the x64 or ARM64 installer
+  against its `SHA256SUMS.txt` entry, silently install it, run the windowed YARC/GL qualification
+  from the installed tree, and silently uninstall it. The legs are native Windows x64, native
+  Windows ARM64, and x64 installer execution under Windows ARM emulation. That emulation leg is
+  reported separately and is not described as native x64. Core-only tags with no app package skip
+  this gate; nightly publication is unchanged.
+- **Signing** is secret-driven. Every macOS file we ship is Developer ID signed and notarized: the
+  app, the macOS core dylibs, `cue2cdi-macos-universal` and the macOS chdman/jagcd tools (composite
+  action `.github/actions/macos-sign`); same-repo PR app packages are too. Without the secrets (fork
+  PRs) the macOS app is ad-hoc signed, everything else unsigned, and the log warns. A notarization
+  failure fails a tag build and only warns on other refs. Every Windows file is Authenticode-signed
+  with Azure Artifact Signing (#1150, composite action `.github/actions/windows-sign`, OpenID
+  Connect, no certificate material anywhere): every exe and dll in the app packages and both
+  installers in one x64 job for both architectures, then smoke-tested from the uploaded artifacts
+  on each architecture's runner; the core DLLs and `cue2cdi` in `release.yml`'s Windows rows; the
+  jagcd tools in `chdman-tools.yml`. Without the six Azure values the Windows files ship unsigned
+  with a notice. The secrets and variables, the
+  hardened-runtime reasoning, the Azure setup and the manual steps are in
+  [`app/packaging/README.md`](../app/packaging/README.md).
+- **Provenance and checksums (#1151).** After the builds, `release.yml`'s `stage` job flattens every
+  artifact, writes `SHA256SUMS.txt`, signs it with the project minisign key
+  (`SHA256SUMS.txt.minisig`; public key `docs/release-signing.pub`, also on the site's Download page)
+  and attests build provenance for every file. The Linux AppImages carry an embedded GPG signature
+  (public key `docs/release-signing-appimage.asc`). Verify any asset with
+  `gh attestation verify <file> --repo libretro/virtualjaguar-libretro`, the checksum list with
+  `minisign -Vm SHA256SUMS.txt -p docs/release-signing.pub`, an AppImage with
+  `python3 app/packaging/linux/verify-appimage.py <file>`. `tools/install.sh` and `install.ps1` do the
+  same before installing (`--no-verify` / `-NoVerify` skips it). Key generation and the secrets:
+  [`app/packaging/README.md`](../app/packaging/README.md), "Signed checksums" / "Signed AppImages".
+- **The signing gate (#1152).** `verify-signatures` runs between staging and publication and checks
+  every asset against the state its class is expected to have (`scripts/release/verify.sh`: macOS
+  Developer ID + notarized, every Windows file `signed` whenever the Azure Artifact Signing secrets
+  and variables exist, AppImage and checksum signatures once their public keys are committed,
+  attestation on everything). On a tag and on
+  `release/**` a miss fails the run and nothing is published; on `develop` it warns, so an outage
+  cannot withhold the core nightly. The per-artifact table (signed, notarized, attested) lands in the
+  job summary and in the release body, replacing hand-written signing prose: do not describe the
+  signing state in `docs/RELEASE_NOTES_vX.Y.Z.md`, the body carries the generated table. To prove a
+  change to this pipeline before merging, dispatch `release.yml` on the branch with **Dry run**
+  ticked: it builds, stages, signs, attests and runs the gate, and publishes nothing.
+- **After the release**, update the stable macOS cask in the [project Homebrew tap](https://github.com/Provenance-Emu/homebrew-virtualjaguar)
+  with the release version and macOS ZIP checksum. A maintainer can also render the winget, Scoop
+  and Flatpak templates from the published `SHA256SUMS.txt` (`app/packaging/manifests/render.sh`).
+  CI never submits to external repositories.
 
 ### 4. Post-tag: update libretro-super
 

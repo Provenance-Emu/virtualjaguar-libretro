@@ -389,14 +389,29 @@ uint8_t bluecv[16][16] = {
 #define BG			0x58		// Background color
 #define INT1		0xE0
 
-/* Default fallback values used when registers haven't been programmed yet */
-#define DEFAULT_LEFT_VISIBLE_HC			(208 - 16 - (1 * 4))
-#define DEFAULT_RIGHT_VISIBLE_HC		(DEFAULT_LEFT_VISIBLE_HC + (VIRTUAL_SCREEN_WIDTH * 4))
+/* Default fallback values used when registers haven't been programmed yet.
+ *
+ * Horizontal window (#1191): the unblanked part of the line, i.e. the
+ * HBE..HBB span the boot ROM programs and every game we have measured
+ * keeps (yarc, jagniccc and Atari's stock VideoInit):
+ *   NTSC  HBE = 125, HBB = $6B1 -> 689 + (HP 844 + 1) = 1534   (1409 clocks)
+ *   PAL   HBE = 158, HBB = $6AF -> 687 + (HP 850 + 1) = 1538   (1380 clocks)
+ * 1409 clocks is exactly Atari's `ntsc_width`, and at the 26.59 MHz video
+ * clock it is ~53 us -- the whole active line, which is what a 4:3 picture
+ * spans -- so the 4:3 aspect the core reports is now correct rather than
+ * an ~8% horizontal stretch.  The old window, HC 188..1492 (NTSC) /
+ * 204..1508 (PAL), started 65 / 47 clocks after the stock HDB1 (123 / 157)
+ * and cut ~16 / ~11 pixels off the left of every such game.
+ *
+ * Both edges stay FIXED (see TOMGetLeftVisibleHC): they are the TV's frame,
+ * not the game's, so a title that moves HDB1 still moves its picture. */
+#define DEFAULT_LEFT_VISIBLE_HC			125
+#define DEFAULT_RIGHT_VISIBLE_HC		1534
 #define DEFAULT_TOP_VISIBLE_VC			31
 #define DEFAULT_BOTTOM_VISIBLE_VC		511
 
-#define DEFAULT_LEFT_VISIBLE_HC_PAL		(208 - 16 - (-3 * 4))
-#define DEFAULT_RIGHT_VISIBLE_HC_PAL	(DEFAULT_LEFT_VISIBLE_HC_PAL + (VIRTUAL_SCREEN_WIDTH * 4))
+#define DEFAULT_LEFT_VISIBLE_HC_PAL		158
+#define DEFAULT_RIGHT_VISIBLE_HC_PAL	1538
 #define DEFAULT_TOP_VISIBLE_VC_PAL		67
 #define DEFAULT_BOTTOM_VISIBLE_VC_PAL	579
 
@@ -414,7 +429,6 @@ uint32_t tomWidth, tomHeight;
 uint32_t tomTimerPrescaler;
 uint32_t tomTimerDivider;
 int32_t tomTimerCounter;
-static uint16_t tomHCReadPhase;
 
 /* Rows TOMExecHalfline actually wrote, tracked live so a mid-frame VDB/VDE
  * change cannot make the count disagree with what was drawn.  `Cur`
@@ -550,21 +564,43 @@ static uint32_t TOMGetLeftVisibleHC(void)
 	return FALLBACK_LEFT_HC;
 }
 
+/* Linear HC of a horizontal register value.  TOM's HC is a 10-bit count
+ * of 0..HP plus bit 10 = "second half of the line" (jtrm-register-map.md),
+ * so $6BF (HDE in Atari's stock init) is tick 703 of the SECOND half, i.e.
+ * 703 + HP + 1 = 1548 on NTSC -- not 1727.  The visible-window edges above
+ * are in this linear unit (the renderers step one PWIDTH per pixel straight
+ * across the half-line boundary), so a register must be decoded before it
+ * is compared with them. */
+static uint32_t TOMLinearHC(uint16_t value)
+{
+	uint32_t hp = (uint32_t)(GET16(tomRam8, HP) & 0x03FF);
+
+	if (value & 0x0400)
+		return (uint32_t)(value & 0x03FF) + hp + 1;
+	return (uint32_t)(value & 0x03FF);
+}
+
 static uint32_t TOMGetRightVisibleHC(void)
 {
 	uint16_t hde = GET16(tomRam8, HDE);
 	uint32_t left = TOMGetLeftVisibleHC();
-	uint32_t max_right = left + (uint32_t)VIRTUAL_SCREEN_WIDTH * 4;
+	uint32_t max_right = FALLBACK_RIGHT_HC;
+	uint32_t hde_hc;
 
-	/* If HDE is zero or not usefully beyond the left edge, return
-	 * the max right (== FALLBACK_RIGHT_HC since left is fixed). */
-	if (hde == 0 || (uint32_t)hde <= left)
+	/* HP == 0 means the video registers have not been programmed; a
+	 * half-line decode against it is meaningless. */
+	if (hde == 0 || (GET16(tomRam8, HP) & 0x03FF) == 0)
 		return max_right;
 
-	/* Right edge is the lesser of HDE and max_right.  This respects
+	/* If HDE is not usefully beyond the left edge, keep the full window. */
+	hde_hc = TOMLinearHC(hde);
+	if (hde_hc <= left)
+		return max_right;
+
+	/* Right edge is the lesser of HDE and the blanking edge.  This respects
 	 * games that program a narrower HDE while preventing overflow. */
-	if ((uint32_t)hde < max_right)
-		return (uint32_t)hde;
+	if (hde_hc < max_right)
+		return hde_hc;
 	return max_right;
 }
 
@@ -726,6 +762,11 @@ uint16_t TOMGetVP(void)
    return GET16(tomRam8, VP);
 }
 
+uint16_t TOMGetVI(void)
+{
+   return GET16(tomRam8, VI);
+}
+
 uint16_t TOMGetMEMCON1(void)
 {
    return GET16(tomRam8, MEMCON1);
@@ -810,6 +851,11 @@ void tom_render_16bpp_cry_rgb_mix_scanline(uint32_t * backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for(i = 0; i < startPos_disp; i++)
          *backbuffer++ = pixel;
@@ -852,6 +898,11 @@ void tom_render_16bpp_cry_scanline(uint32_t * backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for(i = 0; i < startPos_disp; i++)
          *backbuffer++ = pixel;
@@ -950,6 +1001,11 @@ static void tom_render_16bpp_cry_scanline_hires(uint32_t * backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for (sub = 0; sub < n; sub++)
          for (i = 0; i < (unsigned)startPos_disp * (unsigned)n; i++)
@@ -1112,6 +1168,11 @@ static void tom_render_16bpp_rgb_scanline_hires(uint32_t * backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for (sub = 0; sub < n; sub++)
          for (i = 0; i < (unsigned)startPos_disp * (unsigned)n; i++)
@@ -1295,6 +1356,11 @@ void tom_render_24bpp_scanline(uint32_t * VJ_RESTRICT backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for(i = 0; i < startPos_disp; i++)
          *backbuffer++ = pixel;
@@ -1417,6 +1483,11 @@ void tom_render_16bpp_rgb_scanline(uint32_t * VJ_RESTRICT backbuffer)
       uint8_t g = tomRam8[BORD1], r = tomRam8[BORD1 + 1], b = tomRam8[BORD2 + 1];
       uint32_t pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
       startPos_disp = (uint16_t)startPos * pwidth_scale;
+      /* The border fill is part of the row, never longer than it: a left
+       * edge (HDB1) past the row width would otherwise wrap `width -= ...`
+       * below to ~65k and run the pixel loop off the end of the row. */
+      if (startPos_disp > width)
+         startPos_disp = width;
 
       for(i = 0; i < startPos_disp; i++)
          *backbuffer++ = pixel;
@@ -1494,9 +1565,11 @@ void tom_render_16bpp_rgb_scanline(uint32_t * VJ_RESTRICT backbuffer)
  * That is exactly what this models: called from TOMExecHalfline for every
  * half-line, it latches when the beam reaches the aimed-at row.  No beam
  * hit-test window, no pulse generator, and above all no per-clock
- * horizontal counter -- which this core does not have (HC advances once
- * per half-line here) and which a corpus scan says nothing needs: no
- * shipped title reads HC/VC ($F00004/$F00006) at all, Balloons included.
+ * horizontal counter stepping through the line -- HC's bus readback is
+ * derived from emulated time on demand (TOMReadHC), and nothing beam-
+ * driven needs more.  Balloons never reads HC/VC ($F00004/$F00006); the
+ * titles that do read HC use its low bits as a random number (see
+ * TOMReadHC).
  * Synthesising the latched value from the aim point is therefore not a
  * shortcut around a timing model, it is the whole of the observable
  * behaviour.
@@ -1578,6 +1651,44 @@ static void TOMLightgunHalfline(uint16_t halfline)
    SET16(tomRam8, LPV, (uint16_t)vc);
 }
 
+/* Display end (#1191).  TOM stops the OP at HDE and shows the border colour
+ * for the rest of the unblanked line (jtrm-register-map.md, HDE).  The frame
+ * keeps the full window width (TOMGetVideoModeWidth) so the picture sits
+ * where it does on a TV; the columns past the decoded HDE are overwritten
+ * with BORD1/BORD2 here, after the renderer, at 1x or hi-res alike (N-wide
+ * on N sub-rows, so the Nx frame stays a box replication of the 1x one).
+ * Most titles set HDE past the blanking edge and never reach the loop; the
+ * ones that leave the BIOS value ($681 -> HC 1486) lose the line-buffer
+ * columns the hardware also hides -- AvP's parked object (#266) among them. */
+static void TOMFillPastHDE(uint32_t * line, uint32_t n)
+{
+   uint32_t left = TOMGetLeftVisibleHC();
+   uint32_t right = TOMGetRightVisibleHC();
+   uint32_t pwidth = ((GET16(tomRam8, VMODE) & PWIDTH) >> 9) + 1;
+   uint32_t pwidth_scale = (pwidth >= 8) ? (pwidth / 4) : 1;
+   uint32_t col, hr, i, end;
+   uint8_t g, r, b;
+   uint32_t pixel;
+
+   if (right <= left)
+      return;
+   col = ((right - left) / pwidth) * pwidth_scale;
+   if (col >= tomWidth)
+      return;
+
+   g = tomRam8[BORD1]; r = tomRam8[BORD1 + 1]; b = tomRam8[BORD2 + 1];
+   pixel = 0xFF000000 | (r << 16) | (g << 8) | (b << 0);
+   end = tomWidth * n;
+
+   for (hr = 0; hr < n; hr++)
+   {
+      uint32_t * row = line + hr * screenPitch;
+
+      for (i = col * n; i < end; i++)
+         row[i] = pixel;
+   }
+}
+
 void TOMExecHalfline(uint16_t halfline, bool render)
 {
    unsigned i;
@@ -1585,6 +1696,7 @@ void TOMExecHalfline(uint16_t halfline, bool render)
    bool inActiveDisplayArea = true;
    uint16_t startingHalfline;
    uint16_t endingHalfline;
+   uint16_t lateEndHalfline = 0;
    uint32_t * TOMCurrentLine = 0;
    uint16_t topVisible;
    uint16_t bottomVisible;
@@ -1609,17 +1721,12 @@ void TOMExecHalfline(uint16_t halfline, bool render)
    // Update HC to approximate position within the scanline.
    // Bit 10 (0x0400) is the half-line indicator, analogous to VC's
    // field bit 11. The OP tests this via CONDITION_SECOND_HALF_LINE.
-   // Bits 0-9 approximate the position within the half-line.
+   // Bits 0-9 are only a placeholder here: a bus read of HC derives the
+   // count from emulated time instead (TOMReadHC).
    if (halfline & 0x01)
-   {
       SET16(tomRam8, HC, 0x0400 | (hp > 0 ? (hp + 1) / 2 : 0));
-      tomHCReadPhase = hp > 0 ? (hp + 1) / 2 : 0;
-   }
    else
-   {
       SET16(tomRam8, HC, 0);
-      tomHCReadPhase = 0;
-   }
 
    /* Light gun LP edge (#438).  Before the odd-half-line early-out below,
     * because an aim point can sit on an odd half-line and the latch is
@@ -1681,7 +1788,10 @@ void TOMExecHalfline(uint16_t halfline, bool render)
       {
          uint16_t visible_end = TOMGetBottomVisible();
          if (visible_end > 0 && visible_end < endingHalfline)
+         {
+            lateEndHalfline = GET16(tomRam8, VP);
             endingHalfline = visible_end;
+         }
       }
    }
 
@@ -1721,7 +1831,19 @@ void TOMExecHalfline(uint16_t halfline, bool render)
       }
    }
    else
+   {
       inActiveDisplayArea = false;
+      /* The clamp above keeps late passes off bitmap objects, but the OP
+       * still runs on these lines on hardware: a list that parks a GPU
+       * object on a blanking line gets its interrupt there.  Vid Grid
+       * (VDE=$7FF, VP=523) branches to a GPU object only at VC==518 and
+       * builds its movie bitmaps from that ISR; without the pass it
+       * showed a black screen over running movie audio.  Walk the list
+       * with bitmaps skipped so branch/GPU/stop objects still fire. */
+      if (render && lateEndHalfline != 0
+          && halfline >= endingHalfline && halfline < lateEndHalfline)
+         OPProcessListNoBitmaps(halfline);
+   }
 
    // Derive visible window from VDB/VDE registers (with fallback)
 
@@ -1746,6 +1868,19 @@ void TOMExecHalfline(uint16_t halfline, bool render)
          writtenRow = (halfline - topVisible) / 2;//non-interlace
       else
          writtenRow = (((halfline - topVisible) / 2) * 2) + (field2 ? 0 : 1);//interlace
+
+      /* The host framebuffer is MAX_VISIBLE_HEIGHT stock rows tall (libretro.c
+       * VIDEO_BUFFER_HEIGHT).  The window clamp in TOMGetBottomVisible bounds
+       * halflines/2, which is the row count only when non-interlaced; an
+       * interlaced field spreads its rows across twice that range, so a wild
+       * VP/VDB/VDE (an even VP is interlace) made writtenRow reach ~1023 and
+       * every renderer below stored past the end of the buffer.  A row the
+       * buffer cannot hold is not presented, and is not counted as written. */
+      if (writtenRow >= MAX_VISIBLE_HEIGHT)
+      {
+         VJP_LEAVE(VJP_OP);
+         return;
+      }
 
       TOMCurrentLine = &(screenBuffer[writtenRow * hiresRowScale * screenPitch]);
 
@@ -1772,6 +1907,7 @@ void TOMExecHalfline(uint16_t halfline, bool render)
                tom_render_scanline_hires(TOMCurrentLine);
             else
                scanline_render[TOMGetVideoMode()](TOMCurrentLine);
+            TOMFillPastHDE(TOMCurrentLine, hiresRowScale);
          }
          else
          {
@@ -1815,31 +1951,15 @@ void TOMDone(void)
 
 uint32_t TOMGetVideoModeWidth(void)
 {
-   uint16_t hdb1 = GET16(tomRam8, HDB1);
-   uint16_t hde = GET16(tomRam8, HDE);
+   /* The frame is the whole unblanked window at the current pixel width,
+    * whatever HDB1/HDE say: HDB1 only moves the picture inside it (border on
+    * the left, TOMExecHalfline's startPos) and HDE only ends it early
+    * (border on the right, TOMFillPastHDE).  A constant frame keeps the
+    * picture where a TV puts it and the 4:3 aspect exact (#1191). */
    uint16_t pwidth = ((GET16(tomRam8, VMODE) & PWIDTH) >> 9) + 1;
-   uint32_t leftHC = TOMGetLeftVisibleHC();
-   uint32_t rightHC = TOMGetRightVisibleHC();
    uint32_t pwidth_scale = (pwidth >= 8) ? (pwidth / 4) : 1;
 
-   uint32_t dispStart = (hdb1 > leftHC) ? hdb1 : leftHC;
-   uint32_t dispEnd = (hde < rightHC) ? hde : rightHC;
-
-   if (dispEnd > dispStart && dispEnd > leftHC)
-   {
-      uint32_t width = ((dispEnd - leftHC) / pwidth) * pwidth_scale;
-      uint32_t startPos = (dispStart > leftHC)
-         ? ((dispStart - leftHC) / pwidth) * pwidth_scale : 0;
-
-      /* 652 = libretro retro_get_system_av_info max_width; matches the
-       * pwidth=8 fallback below. The old VIRTUAL_SCREEN_WIDTH (326) gate
-       * blocked pwidth=8 modes from reporting their actual register-derived
-       * width even though the fallback was free to return up to 652. */
-      if (width > 0 && width >= startPos && width <= 652)
-         return width;
-   }
-
-   return ((rightHC - leftHC) / pwidth) * pwidth_scale;
+   return ((FALLBACK_RIGHT_HC - TOMGetLeftVisibleHC()) / pwidth) * pwidth_scale;
 }
 
 /* One past the highest framebuffer row TOMExecHalfline wrote in the frame that
@@ -1960,7 +2080,90 @@ void TOMReset(void)
    tomTimerPrescaler = 0;					// TOM PIT is disabled
    tomTimerDivider = 0;
    tomTimerCounter = 0;
-   tomHCReadPhase = 0;
+}
+
+void TOMPITCallback(void);
+
+/* MISC.NET Dtp/Dt drive the live prescaler/divider onto the read bus.
+ * Derive them from the already-serialized scheduled expiration, in full
+ * system clocks (JTRM v8 p.15).  Reads have scheduler-slice resolution;
+ * they must not advance time or reschedule the interrupt. */
+/* HC as the bus sees it.  On hardware HC is a free-running counter: "a
+ * ten bit counter which counts from zero up to the value in the
+ * horizontal period register twice per video line.  An eleventh bit
+ * determines which half of the display is being generated.  The counter
+ * is incremented by the pixel clock" (JTRM Rev 8, Technical Reference
+ * p.11).  So its low bits at the instant of a CPU read are effectively
+ * arbitrary, and games use them as a cheap random source -- the JTRM
+ * calls the register "only for ASIC test purposes", but a scan of 160
+ * cart dumps found sixteen reading it in attract mode alone (Atari Karts,
+ * Bubsy, Iron Soldier 1/2, NBA Jam TE, White Men Can't Jump, Gorf 2000,
+ * ...), and Alien vs Predator reads it in gameplay.
+ *
+ * AvP is where the old model showed.  Its marine AI rolls
+ * `move.w $F00004,d0 / and #7 / cmp #2` (68K $015ADA, RAM-resident code)
+ * to decide whether to open fire, while its Predators roll the game's own
+ * software RNG.  The previous model returned a per-read counter that was
+ * reset to 0 / (HP+1)/2 every half-line, so a read that happens once per
+ * AI tick always saw $0000 or $05A6 -- low bits 0 or 6, never 2 -- and
+ * marines never fired on an Alien player (measured: 30 of 30 rolls).
+ *
+ * The count is the elapsed fraction of the current half-line: the time to
+ * the next half-line event at slice start, less how far into the slice
+ * the reading processor has got (JaguarSliceElapsedUs), scaled to HP+1
+ * ticks.  The 68K is placed to the cycle; a GPU/DSP read is placed only
+ * to the slice resolution its scheduling has.  Derived purely from serialized
+ * event time, so savestates and run-ahead see the same value. */
+static uint16_t TOMReadHC(void)
+{
+   uint16_t hc     = GET16(tomRam8, HC);
+   uint32_t ticks  = (uint32_t)(GET16(tomRam8, HP) & 0x03FF) + 1;
+   double   period = JaguarGetHalflinePeriodUs();
+   double   left   = GetCallbackTime(HalflineCallback, EVENT_MAIN);
+   double   elapsed;
+   uint32_t count;
+
+   if (left < 0.0)
+      return hc;
+
+   elapsed = period - (left - JaguarSliceElapsedUs());
+   if (elapsed < 0.0)
+      elapsed = 0.0;
+   count = (uint32_t)(elapsed * (double)ticks / period);
+   if (count >= ticks)
+      count = ticks - 1;
+
+   return (uint16_t)((hc & 0x0400) | count);
+}
+
+static uint16_t TOMReadPIT(int divider)
+{
+   double usecs = GetCallbackTime(TOMPITCallback, EVENT_MAIN);
+   double tick = vjs.hardwareTypeNTSC ? RISC_CYCLE_IN_USEC : RISC_CYCLE_PAL_IN_USEC;
+   uint64_t clocks;
+   uint32_t period = tomTimerPrescaler + 1;
+   if (!tomTimerPrescaler || usecs < 0.0)
+      return 0;
+   clocks = (uint64_t)(usecs / tick + 0.5);
+   if (!clocks)
+      return 0;
+   return divider ? (uint16_t)((clocks - 1) / period)
+      : (uint16_t)((clocks - 1) % period);
+}
+
+/* IODEC.NET Float1-5 selects MEMCON1 unless a readable target is
+ * decoded.  GB1/GB2 select separate GPU bus windows at $2000 and
+ * above; preserve their existing handling here. Internal video timing
+ * uses accessors, not bus reads of write-only registers. */
+static bool TOMReadable(uint32_t offset)
+{
+   uint32_t word = offset & 0xFFFE;
+   if (word <= 0x000A || (word >= 0x0010 && word <= 0x0016)
+      || word == 0x0020 || word == 0x0022 || word == 0x0050
+      || word == 0x0052 || word == 0x00E0 || word == 0x0200)
+      return true;
+   return word >= 0x2000 || (word >= 0x0400 && word < 0x0800)
+      || (word >= 0x1000 && word < 0x2000);
 }
 
 uint8_t TOMReadByte(uint32_t offset, uint32_t who)
@@ -1978,18 +2181,24 @@ uint8_t TOMReadByte(uint32_t offset, uint32_t who)
    else if ((offset >= 0xF02200) && (offset < 0xF022A0))
       return BlitterReadByte(offset, who);
    else if (offset == 0xF00050)
-      return tomTimerPrescaler >> 8;
+      return TOMReadPIT(0) >> 8;
    else if (offset == 0xF00051)
-      return tomTimerPrescaler & 0xFF;
+      return TOMReadPIT(0) & 0xFF;
    else if (offset == 0xF00052)
-      return tomTimerDivider >> 8;
+      return TOMReadPIT(1) >> 8;
    else if (offset == 0xF00053)
-      return tomTimerDivider & 0xFF;
+      return TOMReadPIT(1) & 0xFF;
+   else if (offset == 0xF00004)
+      return TOMReadHC() >> 8;
+   else if (offset == 0xF00005)
+      return TOMReadHC() & 0xFF;
    else if (offset == 0xF000E0)
       return 0;
    else if (offset == 0xF000E1)
       return TOMIRQControlReg() & 0xFF;
 
+   if (!TOMReadable(offset))
+      return tomRam8[MEMCON1 + (offset & 1)];
    return tomRam8[offset & 0x3FFF];
 }
 
@@ -2006,21 +2215,7 @@ uint16_t TOMReadWord(uint32_t offset, uint32_t who)
       return data;
    }
    else if (offset == 0xF00004)
-   {
-      uint16_t hc = GET16(tomRam8, HC);
-      uint16_t hp = GET16(tomRam8, HP);
-      uint16_t limit = hp > 0 ? (hp + 1) / 2 : 0x400;
-      uint16_t phase = tomHCReadPhase;
-
-      if (limit == 0)
-         limit = 1;
-
-      tomHCReadPhase++;
-      if (tomHCReadPhase >= limit)
-         tomHCReadPhase = 0;
-
-      return (hc & 0x0400) | (phase & 0x03FF);
-   }
+      return TOMReadHC();
    else if ((offset >= GPU_CONTROL_RAM_BASE) && (offset < GPU_CONTROL_RAM_BASE + 0x20))
       return GPUReadWord(offset, who);
    else if ((offset >= GPU_WORK_RAM_BASE) && (offset < GPU_WORK_RAM_BASE + 0x1000))
@@ -2028,11 +2223,10 @@ uint16_t TOMReadWord(uint32_t offset, uint32_t who)
    else if ((offset >= 0xF02200) && (offset < 0xF022A0))
       return BlitterReadWord(offset, who);
    else if (offset == 0xF00050)
-      return tomTimerPrescaler;
+      return TOMReadPIT(0);
    else if (offset == 0xF00052)
-      return tomTimerDivider;
+      return TOMReadPIT(1);
 
-   offset &= 0x3FFF;
    return (TOMReadByte(offset, who) << 8) | TOMReadByte(offset + 1, who);
 }
 
@@ -2400,7 +2594,6 @@ size_t TOMStateLoad(const uint8_t *buf)
 	STATE_LOAD_VAR(buf, tom_video_int_pending);
 	STATE_LOAD_VAR(buf, tomWidth);
 	STATE_LOAD_VAR(buf, tomHeight);
-	tomHCReadPhase = GET16(tomRam8, HC) & 0x03FF;
 
 	return (size_t)(buf - start);
 }

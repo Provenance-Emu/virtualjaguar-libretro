@@ -137,18 +137,92 @@ static void ReportKnownBadDumpLoaded(uint32_t crc)
             (unsigned)verified->crc32);
 }
 
+static int cart_entry_looks_like_68k(uint16_t op);
+
+/* Alpine / dev-board ROM images put offset 0 at cart address $802000 and
+ * often open with a stub that reads its own header through cart addresses
+ * before copying the program to RAM (issue #973).  BadCode4 (Metal) and
+ * (Modified) "(rom)": moveq #0,d1; movea.l $802054,a0 (source); movea.l
+ * $802048,a1 (dest $4000); move.l $80204C,d0 (count); copy; movea.l
+ * $802050,a0; jmp (a0) -- the (bin) build follows at offset $60.  Their
+ * sizes are not "N MiB - 8 KiB", so the Alpine size test missed them, and
+ * the raw scorer loaded them at $4000 (the copied payload's base), where the
+ * stub ran off into the ILLEGAL guard.  Two or more MOVE.L/MOVEA.L abs.L
+ * loads from the image's own first $100 bytes, as seen from $802000, in its
+ * first $40 bytes: nothing else in the corpus does that. */
+static bool LooksLikeAlpineHeaderStub(const uint8_t *buffer, uint32_t size)
+{
+   uint32_t window = size < 0x100 ? size : 0x100;
+   uint32_t offset;
+   unsigned hits = 0;
+
+   for (offset = 0; offset + 6 <= size && offset < 0x40; offset += 2)
+   {
+      uint16_t op = GET16(buffer, offset);
+      uint32_t target;
+
+      if ((op & 0xF1FF) != 0x2039 && (op & 0xF1FF) != 0x2079)
+         continue;
+      target = GET32(buffer, offset + 2);
+      if (target >= 0x802000 && target < 0x802000 + window)
+         hits++;
+   }
+   return hits >= 2;
+}
+
+/* Headerless BJL upload images that the raw scorer cannot place (issue
+ * #972: Hubble Fade and Hubble Nebula open with BSR, Drumpad2 with LEA
+ * abs.L,A7 -- one absolute reference or none in their first 2 KiB, so they
+ * score 0-1 against the bar of 8).  They used to fall through to the
+ * sub-1 MiB cartridge fallback and run from cart+$404 / $800000, which is
+ * not where they were linked.  An image that starts with a 68K instruction
+ * and has no encrypted boot block (byte 0 $F6-$FE, the real BootIntro
+ * carts and the CD BIOS) is a RAM program: load it at the BJL default,
+ * $4000. */
+static bool LooksLikeBjlRamImage(const uint8_t *buffer, uint32_t size)
+{
+   if (size < (CART_UNIVERSAL_MARKER_OFFSET + 8) || size >= 1048576)
+      return false;
+   if (buffer[0] >= 0xF6 && buffer[0] <= 0xFE)
+      return false;
+   return cart_entry_looks_like_68k(GET16(buffer, 0)) != 0;
+}
+
 static bool InferRawBinaryLoadAddress(uint8_t *buffer, uint32_t size, uint32_t *loadAddress)
 {
-   static const uint32_t candidates[] = { 0x00802000, 0x00020000, 0x00004000 };
+   /* $5000 is listed after $4000 so a pure containment tie still resolves
+    * to $4000 exactly as before; only entry-point evidence (below) can pick
+    * it.  $10000 is last for the same reason (issue #972: Painter (bin) is
+    * byte-identical to the payload of the JAGR Painter, whose header puts
+    * it at $10000). */
+   static const uint32_t candidates[] = { 0x00802000, 0x00020000, 0x00004000, 0x00005000,
+      0x00010000 };
    unsigned bestCandidate = 0;
    unsigned bestScore = 0;
+   unsigned bestHw = 0;
+   unsigned bestEntry = 0;
+   unsigned entryCandidate = 0;
+   unsigned entryScore = 0;
    unsigned minScore;
    bool knownStartup;
    unsigned i;
    uint32_t offset;
+   /* One bit per even offset of the scanned 2 KiB: an abs.L instruction
+    * of the kind scored below starts there. */
+   uint8_t decoded[2048 / 16];
 
    if (size < 16 || !loadAddress)
       return false;
+
+   memset(decoded, 0, sizeof(decoded));
+   for (offset = 0; offset + 6 <= size && offset < 2048; offset += 2)
+   {
+      uint16_t op = GET16(buffer, offset);
+
+      if (op == 0x4EB9 || op == 0x4EF9 || (op & 0xF1FF) == 0x41F9
+            || op == 0x2039 || op == 0x2079 || op == 0x2279)
+         decoded[offset >> 4] |= (uint8_t)(1u << ((offset >> 1) & 7));
+   }
 
    /* One known homebrew startup idiom writes big-endian mode before
     * touching TOM.  It used to be a hard REQUIREMENT, which rejected any
@@ -166,9 +240,28 @@ static bool InferRawBinaryLoadAddress(uint8_t *buffer, uint32_t size, uint32_t *
          && GET32(buffer, 6) == 0x00F0210C);
    minScore = knownStartup ? 2 : 8;
 
+   /* Containment alone cannot tell overlapping bases apart.  Chroma-Luma
+    * (bin) and JagMania (issue #818) are linked at $5000, and a $4000
+    * window also contains almost every target they reference, so $4000
+    * won and every call landed $1000 low -- JSR $5804 ran Chroma's font
+    * data.  The decider is entry-point consistency: under the right base a
+    * JSR/JMP abs.L target is the start of the image or the instruction
+    * right after an RTS/RTE/RTR, i.e. the start of a subroutine; a JMP
+    * abs.L target may also be any instruction, and the abs.L instructions
+    * this scan decodes are ones we know.  Under a wrong base that is a
+    * coincidence.  Painter (bin) (issue #972) has only the JMP kind: its
+    * JMP $10012 lands on the LEA $1FFFFC,A7 at image offset $12 under base
+    * $10000 alone, while one LEA $4000,A0 (a RAM buffer below the image)
+    * tips containment to $4000.  (A JSR onto a decoded instruction is not
+    * counted: over the corpus that only ever happened by coincidence.)  Among the bases that clear the
+    * containment bar, the one with the most such hits wins; with no hit for
+    * any base the containment winner stands, so images without the signal
+    * load where they always did. */
    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++)
    {
       unsigned score = 0;
+      unsigned entry = 0;
+      unsigned hw = 0;
       uint32_t base = candidates[i];
 
       for (offset = 0; offset + 6 <= size && offset < 2048; offset += 2)
@@ -176,27 +269,142 @@ static bool InferRawBinaryLoadAddress(uint8_t *buffer, uint32_t size, uint32_t *
          uint16_t op = GET16(buffer, offset);
          uint32_t target;
 
-         if (op != 0x4EB9 && op != 0x4EF9 && op != 0x41F9
+         /* (op & 0xF1FF) == 0x41F9 is LEA abs.L into ANY address register
+          * (A0-A7): $41F9/$43F9/.../$4FF9.  Matching only A0 scored
+          * PlaySFX (issue #739, a BJL image linked at $4000 that loads its
+          * library base with LEA abs.L,A6) at 2 against the minimum of 8,
+          * so it fell through to the headerless-cart fallback and ran from
+          * a garbage cart+$404 vector. */
+         if (op != 0x4EB9 && op != 0x4EF9 && (op & 0xF1FF) != 0x41F9
                && op != 0x2039 && op != 0x2079 && op != 0x2279)
             continue;
 
          target = GET32(buffer, offset + 2);
          if (target >= base && target < base + size)
+         {
+            uint32_t rel = target - base;
+
             score++;
+
+            /* LEA abs.L at a table whose first long is a Jaguar I/O
+             * address ($F00000-$F1FFFF): the descriptor idiom of a
+             * startup that uploads GPU/DSP code ({dest, size, src}).
+             * Random data lands there with probability ~2^-15, so this
+             * only ever fires under the base the image was linked at. */
+            if ((op & 0xF1FF) == 0x41F9 && !(rel & 1) && rel + 4 <= size)
+            {
+               uint32_t first = GET32(buffer, rel);
+
+               if (first >= 0x00F00000 && first <= 0x00F1FFFF)
+                  hw++;
+            }
+
+            if ((op == 0x4EB9 || op == 0x4EF9) && !(rel & 1)
+                  && (rel == 0 || GET16(buffer, rel - 2) == 0x4E75
+                     || GET16(buffer, rel - 2) == 0x4E73
+                     || GET16(buffer, rel - 2) == 0x4E77
+                     || (op == 0x4EF9 && rel < 2048 && rel != offset
+                        && (decoded[rel >> 4] & (1u << ((rel >> 1) & 7))))))
+               entry++;
+         }
       }
 
-      if (score > bestScore)
+      /* A pure containment tie falls to the base with more descriptor
+       * hits.  Native Demo (bin) is linked at $5000 but every one of its
+       * references also fits a $4000 window (15 vs 15, no JSR/JMP entry
+       * hits to decide it), so $4000 won and the image ran 4 KiB low. */
+      if (score > bestScore || (score == bestScore && hw > bestHw))
       {
          bestScore = score;
+         bestHw = hw;
          bestCandidate = i;
+      }
+
+      if (score >= minScore && entry > 0
+            && (entry > bestEntry || (entry == bestEntry && score > entryScore)))
+      {
+         bestEntry = entry;
+         entryScore = score;
+         entryCandidate = i;
       }
    }
 
    if (bestScore < minScore)
       return false;
 
-   *loadAddress = candidates[bestCandidate];
+   *loadAddress = candidates[bestEntry ? entryCandidate : bestCandidate];
    return true;
+}
+
+/* GEMDOS / DRI executable header (Atari ST "PRG" layout, issue #971):
+ *   $00 $601A  $02 text size  $06 data size  $0A bss size  $0E symbol size
+ *   $12-$19 reserved  $1A absflag (0 = a relocation table follows the
+ *   symbols)  $1C text, then data, then symbols, then relocations.
+ * Mandelbrot Demo (PD) is one: 601A with no "JAG" at $1C, text $EBE,
+ * symbols $2CD8, and a zero relocation long.  The older reading of that
+ * shape (JST_WTFOMGBBQ: load address little-endian at $1C) took the first
+ * instruction, $46FC2700, as $0027FC46 and copied the program outside main
+ * RAM.  Only claim the layout when the sizes add up to the file. */
+#define DRI_HEADER_SIZE 0x1C
+
+static bool DriHeaderIsConsistent(const uint8_t *buffer, uint32_t size)
+{
+   uint32_t text, data, bss, syms;
+
+   if (size < DRI_HEADER_SIZE + 2)
+      return false;
+
+   text = GET32(buffer, 0x02);
+   data = GET32(buffer, 0x06);
+   bss  = GET32(buffer, 0x0A);
+   syms = GET32(buffer, 0x0E);
+
+   /* Each field bounded on its own so the sums below cannot wrap. */
+   if (text == 0 || text > size || data > size || syms > size
+         || bss > 0x200000)
+      return false;
+
+   return DRI_HEADER_SIZE + text + data + syms <= size;
+}
+
+/* Apply a GEMDOS relocation table to a program already copied to `base`.
+ * Table: a long offset of the first fixup (0 = none), then one byte per
+ * further fixup: 1 = advance 254 without fixing, 0 = end, else advance that
+ * many bytes and fix.  Each fixup adds `base` to the long at that text
+ * offset.  Returns false on a table that runs off the image. */
+static bool DriRelocate(const uint8_t *buffer, uint32_t size, uint32_t base,
+      uint32_t imageSize)
+{
+   uint32_t pos = DRI_HEADER_SIZE + GET32(buffer, 0x02) + GET32(buffer, 0x06)
+      + GET32(buffer, 0x0E);
+   uint32_t fix;
+
+   if (GET16(buffer, 0x1A) != 0 || pos + 4 > size)
+      return true;                  /* absolute image, or no table at all */
+
+   fix = GET32(buffer, pos);
+   pos += 4;
+   if (fix == 0)
+      return true;
+
+   for (;;)
+   {
+      uint8_t step;
+
+      if (fix + 4 > imageSize)
+         return false;
+      SET32(jagMemSpace, base + fix, GET32(jagMemSpace, base + fix) + base);
+
+      do
+      {
+         if (pos >= size)
+            return false;
+         step = buffer[pos++];
+         if (step == 0)
+            return true;
+         fix += (step == 1) ? 254 : step;
+      } while (step == 1);
+   }
 }
 
 /* Parse the file type based upon file size and/or headers. */
@@ -219,6 +427,8 @@ static uint32_t ParseFileType(uint8_t * buffer, uint32_t size)
    {
       if (buffer[0x1C] == 'J' && buffer[0x1D] == 'A' && buffer[0x1E] == 'G')
          return JST_JAGSERVER;
+      if (DriHeaderIsConsistent(buffer, size))
+         return JST_DRI;
       return JST_WTFOMGBBQ;
    }
 
@@ -228,7 +438,20 @@ static uint32_t ParseFileType(uint8_t * buffer, uint32_t size)
    // We can also check our CRC32 against the internal ROM database to be sure.
    // (We also check for the Memory Track cartridge size here as well...)
    if ((size % 1048576) == 0 || size == 131072)
+   {
+      /* Rayman Demo (1995) (UBI Soft) (issue #973) is exactly 2 MiB but has
+       * no universal header at $400: offset 0 is $802000 (its startup does
+       * JSR $802BE6, JSR $80271C, ...).  Mapped at $800000 every call
+       * landed $2000 low, mid-instruction.  Every commercial cart carries
+       * the $400 marker; without it, let the raw scorer's $802000 verdict
+       * stand and load it like an Alpine image. */
+      if ((size % 1048576) == 0
+            && GET32(buffer, CART_UNIVERSAL_MARKER_OFFSET) != CART_UNIVERSAL_MARKER
+            && InferRawBinaryLoadAddress(buffer, size, &rawLoadAddress)
+            && rawLoadAddress == 0x00802000)
+         return JST_ALPINE;
       return JST_ROM;
+   }
 
    /* Homebrew / bootintro carts are rarely a whole megabyte and are often
     * well under the Memory Track size of 128K.  The universal header at
@@ -240,7 +463,7 @@ static uint32_t ParseFileType(uint8_t * buffer, uint32_t size)
 
    // If the file size + 8192 bytes is divisible by 1M, we probably have an
    // Alpine format ROM.
-   if (((size + 8192) % 1048576) == 0)
+   if (((size + 8192) % 1048576) == 0 || LooksLikeAlpineHeaderStub(buffer, size))
       return JST_ALPINE;
 
    if (InferRawBinaryLoadAddress(buffer, size, &rawLoadAddress))
@@ -251,14 +474,80 @@ static uint32_t ParseFileType(uint8_t * buffer, uint32_t size)
     * be at least large enough to hold the $400 universal-header slot
     * (otherwise DetectPrependedHeaderSize's 512-byte floor is a cart).
     * RAM-load BJL binaries with recognizable absolute refs already
-    * returned JST_RAW_BINARY above.  Files >= 1 MiB that are not an
+    * returned JST_RAW_BINARY above, and ones that open with a 68K
+    * instruction and carry no boot block do so here (issue #972).  Files
+    * >= 1 MiB that are not an
     * exact megabyte multiple stay unrecognized (the bad-dump /
     * leftover-header class ReportUnrecognizedContent names). */
+   if (LooksLikeBjlRamImage(buffer, size))
+      return JST_RAW_BINARY;
    if (size >= (CART_UNIVERSAL_MARKER_OFFSET + 8) && size < 1048576)
       return JST_ROM;
 
    // Headerless crap
    return JST_NONE;
+}
+
+/* Standalone IPS preflight uses the same cartridge classification as the loader. */
+bool JaguarIsHeaderlessCartridge(uint8_t *buffer, size_t size)
+{
+   uint32_t type;
+
+   if (size < CART_UNIVERSAL_MARKER_OFFSET + 8 || size > JGD_ROM_SIZE
+         || DetectPrependedHeaderSize(buffer, (uint32_t)size) != 0)
+      return false;
+
+   type = ParseFileType(buffer, (uint32_t)size);
+   return type == JST_ROM || (type == JST_ALPINE && size <= JGD_AUTO_THRESHOLD - 0x2000);
+}
+
+/* Cartridge address decode (issue #851).
+ *
+ * The cart slot decodes $800000-$DFFEFF, but a ROM only drives the address
+ * lines it has: a 2 MB cart repeats at $A00000 and $C00000.  Flip Out depends
+ * on it -- its routine at $11EE94 does a "cmpa.l $A02000.l,a2" that must read
+ * the cart's own word at $2000, and an unmirrored window returns 0 there and
+ * falls into the ILLEGAL that follows.
+ *
+ * Ground truth is the MiSTer Jaguar core (Jaguar.sv: cart_mask[22:20] ANDed
+ * into the cart address): the mask is armed ONLY for an image of exactly
+ * 1, 2 or 4 MiB (mask 000 / 001 / 011) and every other size is left as-is,
+ * so those are the only sizes mirrored here.  Sizes are the physical ROM
+ * (jaguarROMSize, taken after a prepended copier header is stripped).  The
+ * JTRM says nothing on the subject; jag_sim has no size-based decode to
+ * compare against.
+ *
+ * Done once at load: the read path stays a plain jagMemSpace index.  The
+ * final $100 bytes ($DFFF00-$DFFFFF) are the CDROM overlay and never receive
+ * ROM bytes, hence the JGD_AUTO_THRESHOLD ceiling.  MemTrack still owns its
+ * claimed $900000 window because MTClaimsRead() is tested ahead of the ROM
+ * read.  A GameDrive-banked image (JGD_BANKING) is 16 MB of SDRAM with no
+ * mirror and reads through jgdROM, so it is left alone.
+ *
+ * The window beyond the image is also cleared first: jagMemSpace is static,
+ * so without this a previous title's mirror (or the CD BIOS) would survive a
+ * reload in the same process, and unpopulated cart space reads 0. */
+void JaguarMirrorCart(void)
+{
+   uint8_t *cart = jagMemSpace + 0x800000;
+   uint32_t size = jaguarROMSize;
+   uint32_t flat = (size > JGD_AUTO_THRESHOLD) ? JGD_AUTO_THRESHOLD : size;
+   uint32_t off, n;
+
+   memset(cart + flat, 0, JGD_AUTO_THRESHOLD - flat);
+
+   if (JGD_BANKING())
+      return;
+   if (size != 0x100000 && size != 0x200000 && size != 0x400000)
+      return;
+
+   for (off = size; off < JGD_AUTO_THRESHOLD; off += size)
+   {
+      n = JGD_AUTO_THRESHOLD - off;
+      if (n > size)
+         n = size;
+      memcpy(cart + off, cart, n);
+   }
 }
 
 static bool JaguarLoadFileInternal(uint8_t *buffer, size_t bufsize)
@@ -318,6 +607,7 @@ static bool JaguarLoadFileInternal(uint8_t *buffer, size_t bufsize)
       jaguarCartInserted = true;
       memcpy(jagMemSpace + 0x800000, buffer, flatSize);
       JGDLoadROM(buffer, jaguarROMSize);
+      JaguarMirrorCart();
 
       /* The common cart layout places a 68K vector table right after a
        * $400-byte header: SSP at cart+$400, PC (the real entry point) at
@@ -360,6 +650,18 @@ static bool JaguarLoadFileInternal(uint8_t *buffer, size_t bufsize)
 
          if (validVector)
             jaguarRunAddress = candidate;
+         /* An erased universal header ($FFFFFFFF at $404) is not a raw
+          * code stream at $800000 either: Phase Zero (2000) (PD) (issue
+          * #974) is the signed [a1] dump with the boot block and $400-$40B
+          * wiped to $FF, so $800000 is $FFFF (line-F) while the program
+          * still starts at $802000, the address [a1]'s vector names.
+          * Patching only $404 renders frames byte-identical to [a1]. */
+         else if (candidate == 0xFFFFFFFF
+               && cart_entry_looks_like_68k(GET16(jagMemSpace, 0x802000)))
+         {
+            LOG_INF("[CART] cart+$404 is erased ($FFFFFFFF); entering at $802000\n");
+            jaguarRunAddress = 0x802000;
+         }
          else
          {
             LOG_INF("[CART] cart+$404 ($%08X) is not a valid execute address; "
@@ -406,12 +708,30 @@ static bool JaguarLoadFileInternal(uint8_t *buffer, size_t bufsize)
    }
    else if (fileType == JST_JAGSERVER)
    {
-      /* Detection already verified the JAG header. This load path still assumes
-       * JAGSERVER type 3 and long command sizes; type 2/JAGR needs hardware docs
-       * or a repro before changing behavior. */
+      /* Detection already verified the JAG header.  Type 3 ($0003 at $20):
+       * load $22, length $26, run $2A, code at $2E.  Type 2 (issue #971:
+       * Jaguar Server INTRO / INTROMOD) has no run field: load $22, length
+       * $26, code at $2A, entered at the load address.  Reading a type-2
+       * file as type 3 took the first code long ($23FC03D0) as the run
+       * address and dropped four code bytes.  Other variants (KEYB's $000A)
+       * keep the type-3 reading. */
       uint32_t loadAddress = GET32(buffer, 0x22), runAddress = GET32(buffer, 0x2A);
       uint32_t codeSize = jaguarROMSize - 0x2E;
-      memcpy(jagMemSpace + loadAddress, buffer + 0x2E, codeSize);
+      uint32_t codeOffset = 0x2E;
+
+      if (GET16(buffer, 0x20) == 0x0002)
+      {
+         uint32_t length = GET32(buffer, 0x26);
+
+         codeOffset = 0x2A;
+         codeSize = jaguarROMSize - 0x2A;
+         if (length != 0 && length < codeSize)
+            codeSize = length;
+         runAddress = loadAddress;
+         if (loadAddress >= 0x200000 || codeSize > 0x200000 - loadAddress)
+            return false;
+      }
+      memcpy(jagMemSpace + loadAddress, buffer + codeOffset, codeSize);
       jaguarRunAddress = runAddress;
       jaguarLoadedRAMStart = loadAddress;
       jaguarLoadedRAMEnd = loadAddress + codeSize;
@@ -432,12 +752,41 @@ static bool JaguarLoadFileInternal(uint8_t *buffer, size_t bufsize)
       jaguarLoadedRAMEnd = loadAddress + codeSize;
       return true;
    }
+   else if (fileType == JST_DRI)
+   {
+      /* The header carries no load address: GEMDOS chose one at run time
+       * and relocated.  Place the text+data where its own absolute
+       * references say it belongs, else at the BJL upload address $4000
+       * (Mandelbrot runs at $4000, $5000, $20000 and $40000 alike), then
+       * apply the relocation table, if any, against that base. */
+      uint32_t imageSize = GET32(buffer, 0x02) + GET32(buffer, 0x06);
+      uint32_t bssSize = GET32(buffer, 0x0A);
+      uint32_t loadAddress;
+
+      if (!InferRawBinaryLoadAddress(buffer + DRI_HEADER_SIZE, imageSize, &loadAddress)
+            || loadAddress >= 0x200000)
+         loadAddress = 0x4000;
+      if (imageSize + bssSize > 0x200000 - loadAddress)
+         return false;
+
+      memcpy(jagMemSpace + loadAddress, buffer + DRI_HEADER_SIZE, imageSize);
+      if (!DriRelocate(buffer, jaguarROMSize, loadAddress, imageSize))
+         return false;
+      jaguarRunAddress = loadAddress;
+      jaguarLoadedRAMStart = loadAddress;
+      jaguarLoadedRAMEnd = loadAddress + imageSize;
+      return true;
+   }
    else if (fileType == JST_RAW_BINARY)
    {
       uint32_t loadAddress;
 
       if (!InferRawBinaryLoadAddress(buffer, jaguarROMSize, &loadAddress))
-         return false;
+      {
+         if (!LooksLikeBjlRamImage(buffer, jaguarROMSize))
+            return false;
+         loadAddress = 0x4000;
+      }
 
       memcpy(jagMemSpace + loadAddress, buffer, jaguarROMSize);
       jaguarRunAddress = loadAddress;
@@ -529,7 +878,7 @@ bool JaguarCartNeedsBIOS(const uint8_t *buffer, uint32_t size)
    if (cart_entry_looks_like_68k(op))
       return false;
    /* Byte 0 of an encrypted boot block is the negated count of 65-byte
-    * RSA blocks.  Atari's standard 10-block block (0xF6) is on every
+    * RSA blocks.  Atari's standard 10-block boot block (0xF6) is on every
     * commercial cart, several of which have entry opcodes the 68K check
     * above misses (Hover Strike $203C, Rayman $2039), so only 2-9 blocks
     * (0xF7-0xFE) mark a jagcrypt / GPU-only cart: Tursi intros (FC/FE),

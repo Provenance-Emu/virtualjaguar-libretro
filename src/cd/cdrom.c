@@ -391,6 +391,8 @@ static bool dsaResponseReady = false;
 // Tracks whether the current response is multi-word (TOC) or single-word.
 // Used by DSCNTRL read to clear bit 13 for single-word responses (MiSTer behavior).
 static bool isMultiWordResponse = false;
+/* Last $03nn/$14nn word handed out, returned by early DS_DATA reads. */
+static uint16_t dsaLastMultiWord = 0;
 
 // BUTCH status bit tracking (per MiSTer FPGA reference):
 // bit 12 (TX buffer empty): set when DS_DATA is written, cleared when DSCNTRL is read
@@ -835,6 +837,21 @@ void CDROMDiagGetSeekWedgeState(uint32_t *seekStarts, uint32_t *seekDones,
    if (fifoDrains) *fifoDrains = cdFifoDrainCount;
 }
 
+/* Low byte of the BUTCH interrupt-control register ($DFFF03): bit 0 =
+ * master interrupt enable, bit 1 = FIFO half-full interrupt enable (butch.v
+ * map, test/mister_ground_truth.h).  Read-only, for cd_seek_wedge. */
+uint8_t CDROMDiagGetButchIntCtrl(void)
+{
+   return cdRam[BUTCH + 3];
+}
+
+/* Low byte of I2CNTRL ($DFFF13): bit 2 = I2S FIFO data enable (the same
+ * bit BUTCHExec gates FIFO fill on).  Read-only, for cd_seek_wedge. */
+uint8_t CDROMDiagGetI2SCtrl(void)
+{
+   return cdRam[I2CNTRL + 3];
+}
+
 uint32_t CDROMDiagGetFirstSeekBlock(void)
 {
    return diag_firstSeekBlock;
@@ -872,6 +889,7 @@ void CDROMReset(void)
    fifoDataReady = false;
    dsaResponseReady = false;
    isMultiWordResponse = false;
+   dsaLastMultiWord = 0;
    txBufferEmpty = true;
    cdPlaying = false;
    seekDelay = 0;
@@ -1252,6 +1270,13 @@ uint16_t CDROMReadWord(uint32_t offset, uint32_t who/*=UNKNOWN*/)
       if (haveCDGoodness && fifoDataReady)
          data |= (1 << 4);
    }
+   else if (offset == DS_DATA && haveCDGoodness && isMultiWordResponse
+            && dsaQueueCount == 0 && !dsaResponseReady)
+   {
+      /* A read before the next TOC word has arrived (bit 13 low) sees the
+       * receive latch unchanged; it must not advance the response. */
+      data = dsaLastMultiWord;
+   }
    else if (offset == DS_DATA && haveCDGoodness)
    {
       // DSA response queue takes priority — this ensures the seek response
@@ -1446,6 +1471,9 @@ TOC: 2 10 00  b 00:00:00 00 54:26:17   <-- Track #11
          data = cdCmd;								// Echo: $70nn
       else
          data = 0x0400;
+
+      if (isMultiWordResponse)
+         dsaLastMultiWord = (uint16_t)data;
 
       // Multi-word commands: keep dsaResponseReady true while there are
       // more data words to deliver; clear it after the last data word so
@@ -1831,8 +1859,15 @@ void CDROMWriteWord(uint32_t offset, uint16_t data, uint32_t who/*=UNKNOWN*/)
       }
       else if ((data & 0xFF00) == 0x0300 || (data & 0xFF00) == 0x1400)
       {
-         dsaResponseReady = true;
-         isMultiWordResponse = true;  // TOC responses are multi-word
+         /* TOC responses are multi-word.  The first word arrives after the
+          * usual serial turnaround, not with the command write: Ocean
+          * Depths' TOC reader (the Atari CD library's) does `tst.w DS_DATA`
+          * right after writing $14nn, and a word already sitting there got
+          * consumed by that dummy read -- the collector never saw $60nn
+          * and waited forever for the rest of the track. */
+         dsaResponseReady = false;
+         dsaResponseDelay = DSA_RESPONSE_DELAY_TICKS;
+         isMultiWordResponse = true;
       }
       else if ((data & 0xFF00) == 0x0200)
       {
@@ -2839,6 +2874,7 @@ size_t CDROMStateSave(uint8_t *buf)
 	STATE_SAVE_VAR(buf, dsaQueueCount);
 	STATE_SAVE_VAR(buf, dsaResponseDelay);
 	STATE_SAVE_VAR(buf, cdDriveSpeed);
+	STATE_SAVE_VAR(buf, dsaLastMultiWord);
 
 	return (size_t)(buf - start);
 }
@@ -2961,6 +2997,12 @@ size_t CDROMStateLoad(const uint8_t *buf, uint32_t stateVersion)
 	else
 		cdDriveSpeed = CD_SPEED_DOUBLE;
 
+	/* See STATE_VERSION_CDROM_DSA_LASTWORD. */
+	if (stateVersion >= STATE_VERSION_CDROM_DSA_LASTWORD)
+		STATE_LOAD_VAR(buf, dsaLastMultiWord);
+	else
+		dsaLastMultiWord = 0;
+
 	/* Q-subcode serializer: nothing is serialized on purpose.  Arming is
 	 * re-derived from the SBCNTRL register saved inside cdRam above, and
 	 * the frame/sequence state resyncs within one sector of streaming --
@@ -2970,6 +3012,69 @@ size_t CDROMStateLoad(const uint8_t *buf, uint32_t stateVersion)
 	subQSeq = 0;
 	subQSampleCnt = 0;
 	subQValid = false;
+
+	return (size_t)(buf - start);
+}
+
+/* ------------------------------------------------------------------ */
+/* Trailing CDROM drive-timing chunk (#804)                            */
+/*                                                                     */
+/* Two statics the main CDROM chunk never carried.  fifoRefillAccum is  */
+/* the error-diffusion remainder behind CDROMNextRefillDelay(): it      */
+/* decides whether the NEXT FIFO refill interval is 2 or 3 ticks, so    */
+/* leaving it at the replay's value shifted every later refill by one   */
+/* tick (Hover Strike real-BIOS load: state_reconverges differed in     */
+/* fifoFillDelay 41 frames after the rollback).  cdPrevShouldIRQ is the */
+/* edge detector for the 68K/GPU CD interrupt: the same class of hidden */
+/* cross-tick state, saved alongside (no divergence was observed from   */
+/* it on its own).                                                      */
+/* ------------------------------------------------------------------ */
+
+#define CDROM_EXT_MAGIC 0x31584443u   /* "CDX1" little-endian */
+
+size_t CDROMStateExtSize(void)
+{
+	return 4u + 4u + 1u;   /* magic, fifoRefillAccum, cdPrevShouldIRQ */
+}
+
+size_t CDROMStateExtSave(uint8_t *buf)
+{
+	uint8_t *start = buf;
+	uint32_t magic = CDROM_EXT_MAGIC;
+	uint8_t  b     = cdPrevShouldIRQ ? 1 : 0;
+
+	STATE_SAVE_VAR(buf, magic);
+	STATE_SAVE_VAR(buf, fifoRefillAccum);
+	STATE_SAVE_VAR(buf, b);
+
+	return (size_t)(buf - start);
+}
+
+void CDROMStateExtReset(void)
+{
+	fifoRefillAccum = 0;
+	cdPrevShouldIRQ = false;
+}
+
+size_t CDROMStateExtLoad(const uint8_t *buf)
+{
+	const uint8_t *start = buf;
+	uint32_t magic;
+	uint8_t  b;
+
+	STATE_LOAD_VAR(buf, magic);
+	if (magic != CDROM_EXT_MAGIC)
+	{
+		CDROMStateExtReset();
+		return (size_t)(buf - start);
+	}
+	STATE_LOAD_VAR(buf, fifoRefillAccum);
+	STATE_LOAD_VAR(buf, b);
+	cdPrevShouldIRQ = (b != 0);
+	/* CDROMNextRefillDelay does fifoRefillAccum / 100 and % 100: only
+	 * 0..99 is ever produced, so anything else came from a damaged file. */
+	if (fifoRefillAccum < 0 || fifoRefillAccum >= 100)
+		fifoRefillAccum = 0;
 
 	return (size_t)(buf - start);
 }
