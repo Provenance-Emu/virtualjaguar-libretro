@@ -1,0 +1,66 @@
+name: Verify published Provenance Apple cores
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Apple core release tag
+        required: true
+        default: apple-3.13.1-e7804b01
+      consumer:
+        description: Provenance commit containing the release asset checksums
+        required: true
+        default: 7686dc036f8191533f0d92057d9f61e349bbbe13
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Verify the four released device and simulator dylibs
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          CONSUMER: ${{ inputs.consumer }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^apple-[a-zA-Z0-9.-]+$ && "$CONSUMER" =~ ^[0-9a-f]{40}$ ]]
+          sha=$(git rev-parse HEAD)
+          version=$(awk -F'"' '/^display_version =/ {print $2}' dist/info/virtualjaguar_libretro.info)
+          test -n "$version"
+          sed -nE 's/^RETRO_API .*[^[:alnum:]_](retro_[[:alnum:]_]+)\(.*/_\1/p' \
+            libretro-common/include/libretro.h | LC_ALL=C sort -u > "$RUNNER_TEMP/required-symbols"
+          test -s "$RUNNER_TEMP/required-symbols"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/Provenance-Emu/Provenance/$CONSUMER/CoresRetro/RetroArch/scripts/release-assets.sha256" -o lock
+          for platform in IOS TVOS IOSSIMULATOR TVOSSIMULATOR; do
+            case "$platform" in IOS*) os=ios ;; TVOS*) os=tvos ;; esac
+            case "$platform" in *SIMULATOR) prefix=simulator- ;; *) prefix='' ;; esac
+            dylib="virtualjaguar_libretro_${os}.dylib"
+            archive="$prefix$dylib.zip"
+            url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$archive"
+            hashes=$(awk -v url="$url" '$3 == url { print $1, $2; count++ } END { exit count != 1 }' lock)
+            read -r zip_sha dylib_sha <<< "$hashes"
+            curl -fsSL --retry 3 "$url" -o "$archive"
+            echo "$zip_sha  $archive" | shasum -a 256 -c -
+            test "$(unzip -Z1 "$archive")" = "$dylib"
+            unzip -p "$archive" > "$dylib"
+            echo "$dylib_sha  $dylib" | shasum -a 256 -c -
+            test "$(xcrun lipo -archs "$dylib")" = arm64
+            xcrun vtool -show-build "$dylib" > build-version
+            test "$(awk '$1 == "platform" {print $2}' build-version)" = "$platform"
+            test "$(awk '$1 == "minos" {print $2}' build-version)" = 17.0
+            strings "$dylib" > binary-strings
+            grep -Fx "$version ${sha:0:8}" binary-strings
+            xcrun nm -gjU "$dylib" | LC_ALL=C sort -u > exports
+            if grep -v '^_retro_' exports; then exit 1; fi
+            LC_ALL=C comm -23 required-symbols exports > missing
+            if test -s missing; then cat missing; exit 1; fi
+            echo "$TAG $sha $platform arm64 $dylib_sha"
+          done
