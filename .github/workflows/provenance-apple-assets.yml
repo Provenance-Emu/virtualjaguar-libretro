@@ -17,12 +17,14 @@ permissions:
 
 jobs:
   verify:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
+      - name: Install LLVM Mach-O tools
+        run: sudo apt-get update -qq && sudo apt-get install -y llvm-18
       - name: Verify the four released device and simulator dylibs
         shell: bash
         env:
@@ -30,6 +32,8 @@ jobs:
           CONSUMER: ${{ inputs.consumer }}
         run: |
           set -euo pipefail
+          llvm_bin=$(llvm-config-18 --bindir)
+          export PATH="$llvm_bin:$PATH"
           [[ "$TAG" =~ ^apple-[a-zA-Z0-9.-]+$ && "$CONSUMER" =~ ^[0-9a-f]{40}$ ]]
           sha=$(git rev-parse HEAD)
           version=$(awk -F'"' '/^display_version =/ {print $2}' dist/info/virtualjaguar_libretro.info)
@@ -52,13 +56,13 @@ jobs:
             test "$(unzip -Z1 "$archive")" = "$dylib"
             unzip -p "$archive" > "$dylib"
             echo "$dylib_sha  $dylib" | shasum -a 256 -c -
-            test "$(xcrun lipo -archs "$dylib")" = arm64
-            xcrun vtool -show-build "$dylib" > build-version
-            test "$(awk '$1 == "platform" {print $2}' build-version)" = "$platform"
+            test "$(llvm-lipo -archs "$dylib" | xargs)" = arm64
+            llvm-objdump --macho --private-headers "$dylib" > build-version
+            test "$(awk '$1 == "platform" {print toupper($2)}' build-version)" = "$platform"
             test "$(awk '$1 == "minos" {print $2}' build-version)" = 17.0
             strings "$dylib" > binary-strings
             grep -Fx "$version ${sha:0:8}" binary-strings
-            xcrun nm -gjU "$dylib" | LC_ALL=C sort -u > exports
+            llvm-nm --defined-only --extern-only --format=just-symbols "$dylib" | LC_ALL=C sort -u > exports
             if grep -v '^_retro_' exports; then exit 1; fi
             LC_ALL=C comm -23 required-symbols exports > missing
             if test -s missing; then cat missing; exit 1; fi
