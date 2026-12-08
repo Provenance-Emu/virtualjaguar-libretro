@@ -230,6 +230,35 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "enabled"
    },
+   {
+      "virtualjaguar_jgd_sd_timing",
+      "GameDrive SD Card Timing (Developers)",
+      NULL,
+      "For homebrew developers: make the GameDrive's SD card calls take as long as they do on a console (measured on an NTSC Jaguar: a read costs about 1 ms a call plus 3.3 us a byte, some 300 KB a second; a seek 3.7 ms; an open 7 ms). Off, they complete at once, so a program that reads the card while it runs looks faster here than it is. Interrupts run during a call, as on the console. Takes effect when the program next installs the GameDrive BIOS, normally at its start.",
+      NULL,
+      "diagnostics",
+      {
+         { "disabled", NULL },
+         { "enabled",  NULL },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
+   {
+      "virtualjaguar_hw_hazards",
+      "Hardware Hazard Checks (Developers)",
+      NULL,
+      "For homebrew developers: watch for code the Atari documentation says is unreliable on a real console, which this core otherwise runs cleanly. 'Warn' logs each place once and changes nothing. 'Strict' also makes it fail the way the console can, so a hazard shows up here instead of only on hardware. Checked now: a GPU/DSP flags store in the delay slot of a taken jump that switches the register bank (the branch target can run in the old bank; JTRM v8 p.140), an indexed load/store in a jump's delay slot with interrupts enabled (warned only), and GameDrive calls the real cartridge hangs on (a read into a buffer not on a 4-byte boundary, a read past the end of a file, a sixth open file, a second debug string with nothing reading the USB port). Leave Off for playing games.",
+      NULL,
+      "diagnostics",
+      {
+         { "disabled", "Off" },
+         { "warn",     "Warn" },
+         { "strict",   "Strict" },
+         { NULL, NULL },
+      },
+      "disabled"
+   },
    /* Speed category, ordered by what a user should try first: the two
     * free fast-forwards (identical output, less work), then the two
     * overclocks, which change what the game computes and can break it.
@@ -350,12 +379,13 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "virtualjaguar_dram_timing",
       "DRAM Timing (Experimental)",
       NULL,
-      "Charge the GPU and 68000 realistic DRAM access time once they leave their local buses, pacing hardware-timed games (Doom-class) closer to real hardware. Each processor pays only its own costs, so relative CPU/GPU timing is preserved. Still being calibrated. Switches off DSP Idle-Loop Fast-Forward while enabled.",
+      "Charge the GPU and 68000 realistic DRAM access time once they leave their local buses, pacing hardware-timed games (Doom-class) closer to real hardware. Each processor pays only its own costs, so relative CPU/GPU timing is preserved. Still being calibrated. 'Measured' uses 68000 bus and Object Processor costs fitted to a real NTSC Jaguar (jaguar-hw-probe). Switches off DSP Idle-Loop Fast-Forward while enabled.",
       NULL,
       "accuracy",
       {
          { "disabled", NULL },
          { "enabled",  NULL },
+         { "measured", "Measured (real Jaguar)" },
          { NULL, NULL },
       },
       "disabled"

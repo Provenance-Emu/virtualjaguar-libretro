@@ -44,6 +44,15 @@ contains the work (that tag is the whole reason to link).
 - Forgot the tag at creation? **Edit the description.** `edited` re-runs the job and it links then;
   no need to push a commit. The job checks out the BASE ref, never the PR head, because it runs
   `pull_request_target` with a write token.
+- **`pull_request_target` is blocked by default.** Since 2026-12-02 GitHub refuses that event on
+  public repositories unless a repository Actions policy allows it. The policy "Allow
+  pull_request_target for metadata-only PR workflows" (Settings > Actions > Policies) allows it for
+  exactly four files: `pr-issue-link.yml`, `labeler.yml`, `warn-pr-base.yml` and
+  `close-referenced-issues.yml`. A new workflow on that event, or one of those four gaining a second
+  trigger, ends as `startup_failure` with no jobs until a repository admin adds it to the policy
+  (`gh api repos/libretro/virtualjaguar-libretro/actions/policies`). The API reports only "workflow
+  file issue"; the real reason is the annotation on the run's web page. A blocked run cannot be
+  re-run: fire a new event (edit the PR description).
 - Genuinely issue-less PR → add the `no-issue` label.
 - Still close the issue by hand when the PR merges (keywords don't fire on `develop`).
 
@@ -211,7 +220,7 @@ manual runs and integration-branch pushes keep the full compiler matrix. The con
 live in `.github/ci/core-matrix.json`; a Ruby workflow-contract check rejects mismatched
 compiler/SDK/architecture settings before any rows are omitted.
 
-The seven native C/C++ matrix rows, GCC/Clang differences, MSVC checks, coverage,
+The eight native C/C++ matrix rows, GCC/Clang differences, MSVC checks, coverage,
 ASan/UBSan, clang-tidy and production -> `TEST_EXPORTS=1` -> production mode-switch
 coverage stay independent. Compile-only fallback builds use the same `RELEASE_DEBUG_INFO=1`
 configuration as Release (adds debug information to the optimized production build).
@@ -280,3 +289,20 @@ platforms. `verification_run` performs a strict check of an existing trusted Rel
 and uploads the new signing table. It creates no release and performs no compilation.
 The GL workflow's diagnostic dispatch uses an existing candidate for focused Windows ARM
 emulation or macOS preset checks.
+
+## Windows ARM64 core
+
+Release/nightly cross-compiles `windows-arm64` with the SHA-256-pinned LLVM MinGW
+UCRT toolchain on x64 Windows, which also supports the existing Azure signing action.
+The DLL must be PE32+ ARM64 with the complete production libretro export surface and
+no separate MinGW runtime DLL dependencies. A native `windows-11-arm` job loads the
+signed DLL and renders the committed YARC ROM before staging. Native Clang/NEON
+compilation is also retained in C/C++ CI. Split debug symbols ship alongside the core.
+
+`Windows ARM64 core addendum` (`windows-arm-core.yml`) can build unchanged sources
+from a published stable tag, sign on x64 and smoke-test on native ARM64. Its default
+dispatch does not publish. With `sign=true,publish=true`, it verifies the original
+release, preserves all existing payloads, adds the DLL/debug archive, re-signs the
+complete checksums, attests the additions and updated checksum files, strictly checks
+all assets, then updates downloads and release notes. Use this for missing-target
+backfills instead of restarting all platforms.

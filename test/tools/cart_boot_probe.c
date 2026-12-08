@@ -10,7 +10,7 @@
  *       nonblack_max_pct=<peak %% of any frame lit> lit_frames=<frames meeting --lit-percent (default 1)> \
  *       motion=<distinct sampled frame hashes> \
  *       audio_nonsilent=<samples> audio_onset=<frame|-1> \
- *       bios_ran=<0|1> handoff=<frame|-1> final_op=$<WORD> halt_frames=<n> \
+ *       bios_ran=<0|1> handoff=<frame|-1> final_op=$<WORD> halt_frames=<n> halt_pc=$<PC> \
  *       scored_from=<frame> scored_frames=<n> scored_lit_frames=<n> \
  *       scored_motion=<n> scored_audio_nonsilent=<samples> \
  *       trap_frames=<n> trap_pc=$<PC> trap_handler=$<PC> \
@@ -37,7 +37,11 @@
  *   final_op     the opcode word at the final PC.  $60FE is BRA.S * -- the boot
  *                ROM's own halt loop (it executes ILLEGAL, NOP, BRA.S * when it
  *                rejects the cartridge).
- *   halt_frames  consecutive frames the 68K has been parked on a $60FE loop.
+ *   halt_frames  consecutive frames the 68K has been parked on a $60FE loop:
+ *                the final PC is one, or (the frame ended inside an interrupt
+ *                handler, which a slow bus timing makes the usual case) one of
+ *                the last 1024 instructions in the pcQueue ring was.
+ *   halt_pc      that loop's address (0 when halt_frames is 0).
  *   scored_*     the counters restarted at the handoff (== whole-run values
  *                whenever there is no boot phase or no handoff was seen).
  *   trap_frames  consecutive frames, up to the last one, that ended with the
@@ -64,7 +68,9 @@
  * signatures reach the script through this probe's stderr because the
  * harness forwards core WARN/ERR log lines by default.
  *
- * Needs the wide test ABI (make TEST_EXPORTS=1) for m68k_get_reg.
+ * The wide test ABI (make TEST_EXPORTS=1) exposes m68k_get_reg and the
+ * reset-fill observer. The latter masks host pixels sourced from
+ * undrawn nonzero RAM before either video counter sees the frame.
  *
  * Build:
  *   cc -O2 -Wall -std=c99 -I. -I./src -I./libretro-common/include \
@@ -105,9 +111,7 @@
 #define PROBE_VEC_LAST  11u
 
 typedef struct {
-    unsigned last_nonblack;      /* non-black pixels in most recent frame */
-    unsigned max_nonblack;       /* peak across the run — a title mid-fade
-                                    on the final frame still counts */
+    double max_nonblack_pct;     /* peak percentage at each frame's own resolution */
     unsigned lit_frames;         /* frames with >~1%% non-black pixels */
     unsigned last_w, last_h;
     unsigned frames;             /* frames with a non-duped video callback */
@@ -131,11 +135,10 @@ static void probe_video_track(probe_video_state *st, unsigned width,
                               unsigned height, unsigned nonblack,
                               uint32_t hash)
 {
-    st->last_nonblack = nonblack;
-    if (st->last_nonblack > st->max_nonblack)
-        st->max_nonblack = st->last_nonblack;
-    if (nonblack && (double)nonblack * 100.0 >=
-        (double)width * height * probe_lit_percent)
+    double pct = 100.0 * nonblack / ((double)width * height);
+    if (pct > st->max_nonblack_pct)
+        st->max_nonblack_pct = pct;
+    if (nonblack && pct >= probe_lit_percent)
         st->lit_frames++;
     st->frames++;
     st->last_w = width;
@@ -217,6 +220,34 @@ static void probe_mark_handoff(probe_boot_state *b, unsigned frame, int fresh)
 static unsigned probe_op_at(const uint8_t *mem, unsigned long addr)
 {
     return (unsigned)((mem[addr] << 8) | mem[addr + 1]);
+}
+
+/* 1 when the 68K is parked on a BRA.S * below the cartridge: at the final
+ * PC, or interrupted out of one within the last 1024 instructions.  The
+ * boot ROM keeps its video interrupt running while it sits in the reject
+ * halt, so a frame can end inside the handler; the end-of-frame PC alone
+ * then never shows the halt. */
+static int probe_halt_loop(const probe_boot_state *b, unsigned long pc,
+                           unsigned long *halt)
+{
+    unsigned i;
+
+    if (b->final_op == PROBE_OP_HALT) {
+        *halt = pc;
+        return 1;
+    }
+    if (!b->pc_queue || !b->memspace)
+        return 0;
+    for (i = 0; i < PROBE_PCQ_LEN; i++) {
+        unsigned long q = b->pc_queue[i] & 0xFFFFFFu;
+
+        if (q + 1 < PROBE_BOOT_HI && !probe_in_cart(q)
+            && probe_op_at(b->memspace, q) == PROBE_OP_HALT) {
+            *halt = q;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* 1 when the pcQueue ring shows the 68K stuck in an exception loop (see
@@ -308,6 +339,7 @@ static bool probe_frame_cb(void *userdata, unsigned frame)
 
     if (b->handoff < 0) {
         int in_cart = probe_in_cart(pc);
+        unsigned long halt = 0;
         unsigned i;
 
         /* A title that copies itself to RAM straight away could be missed by
@@ -318,12 +350,12 @@ static bool probe_frame_cb(void *userdata, unsigned frame)
                 in_cart = 1;
         if (in_cart) {
             probe_mark_handoff(b, frame, 1);
-        } else if (b->final_op == PROBE_OP_HALT) {
-            if (b->halt_frames && b->halt_pc == pc)
+        } else if (probe_halt_loop(b, pc, &halt)) {
+            if (b->halt_frames && b->halt_pc == halt)
                 b->halt_frames++;
             else
                 b->halt_frames = 1;
-            b->halt_pc = pc;
+            b->halt_pc = halt;
             if (b->halt_frames >= PROBE_PARK_FRAMES)
                 return false;   /* rejected: the boot ROM halted itself */
         } else {
@@ -431,8 +463,9 @@ int main(int argc, char **argv)
     unsigned int (*get_reg)(void *, int) = NULL;
     unsigned long final_pc = 0;
     int pc_valid = 0;
-    unsigned total_px, i;
-    double nonblack_pct = 0.0;
+    unsigned i;
+    static uint8_t reset_ram[2 * 1024 * 1024];
+    uint8_t **reference;
     harness_result res;
 
     memset(&vpair, 0, sizeof(vpair));
@@ -467,6 +500,13 @@ int main(int argc, char **argv)
     cfg.video_callback = probe_video_cb;
     cfg.video_callback_data = &vpair;
 
+    reference = (uint8_t **)harness_dlsym(&cfg, "vjtrace_boot_video_reference");
+    if (!reference) {
+        fprintf(stderr, "cart_boot_probe requires a current TEST_EXPORTS=1 core for video scoring\n");
+        return 2;
+    }
+    *reference = reset_ram;
+
     if (!harness_load_rom(&cfg)) {
         printf("CARTPROBE rom=\"%s\" load_fail=1\n",
                cfg.rom_path ? cfg.rom_path : "?");
@@ -499,24 +539,19 @@ int main(int argc, char **argv)
         pc_valid = 1;
     }
 
-    total_px = vstate->last_w * vstate->last_h;
-    if (total_px)
-        nonblack_pct = 100.0 * (double)vstate->max_nonblack / (double)total_px;
-    if (nonblack_pct > 100.0)
-        nonblack_pct = 100.0;
-
     printf("CARTPROBE rom=\"%s\" frames=%u w=%u h=%u pc_valid=%d pc=$%06lX "
            "nonblack_max_pct=%.1f lit_frames=%u motion=%u "
            "audio_nonsilent=%u audio_onset=%d "
-           "bios_ran=%d handoff=%d final_op=$%04X halt_frames=%u "
+           "bios_ran=%d handoff=%d final_op=$%04X halt_frames=%u halt_pc=$%06lX "
            "scored_from=%u scored_frames=%u scored_lit_frames=%u "
            "scored_motion=%u scored_audio_nonsilent=%u "
            "trap_frames=%u trap_pc=$%06lX trap_handler=$%06lX",
            cfg.rom_path, cfg.video.total_frames_rendered,
            vstate->last_w, vstate->last_h, pc_valid, final_pc,
-           nonblack_pct, vstate->lit_frames, vstate->distinct_hashes,
+           vstate->max_nonblack_pct, vstate->lit_frames, vstate->distinct_hashes,
            cfg.audio.total_nonsilent, cfg.audio.first_audio_frame,
            boot.bios_ran, boot.handoff, boot.final_op, boot.halt_frames,
+           boot.halt_frames ? boot.halt_pc : 0ul,
            boot.scored_from, sstate->frames, sstate->lit_frames,
            sstate->distinct_hashes,
            cfg.audio.total_nonsilent - boot.audio_base,
