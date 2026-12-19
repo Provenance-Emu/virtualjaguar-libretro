@@ -45,7 +45,8 @@ jobs:
       - name: Compare nightly against develop
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+          # The fork publishes the site for upstream builds.
+          REPO: libretro/virtualjaguar-libretro
         run: |
           set -euo pipefail
 
